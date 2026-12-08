@@ -143,7 +143,7 @@ class TranscriberPanel(ttk.Frame):
         self.purfview_entry.pack(side="left", fill="x", expand=True, padx=6)
         self.purfview_btn = ttk.Button(exe_row, text="Browse", command=self._pick_purfview)
         self.purfview_btn.pack(side="left")
-        ttk.Checkbutton(initial, text="Verify transcript and actors against PDF: OpenAI, then Gemini",
+        ttk.Checkbutton(initial, text="Verify transcript and actors against PDF with ChatGPT",
                         variable=self.v_verify_pdf, command=self._toggle_video).pack(anchor="w", padx=8)
         pdf_row = ttk.Frame(initial); pdf_row.pack(fill="x", padx=8, pady=3)
         ttk.Label(pdf_row, text="Episode PDF").pack(side="left")
@@ -256,7 +256,7 @@ class TranscriberPanel(ttk.Frame):
         asr_engine = self.asr_engine_var.get()
         purfview_exe = self.purfview_var.get().strip()
         if verify_pdf and (not os.path.isfile(reference_pdf) or not reference_pdf.lower().endswith(".pdf")):
-            messagebox.showerror("Error", "Select a valid episode PDF for both verification passes.")
+            messagebox.showerror("Error", "Select a valid episode PDF for transcript verification.")
             return
         if not skip_asr and asr_engine == "purfview":
             from .initial_pass import resolve_purfview

@@ -1,4 +1,4 @@
-"""Timed Purfview transcription and two conservative PDF verification passes."""
+"""Timed Purfview transcription and conservative PDF verification."""
 
 from __future__ import annotations
 
@@ -233,15 +233,13 @@ Los tiempos e IDs son inmutables. No introduzcas etiquetas ASS ni llaves.
 No incluyas marcas de tiempo ASR entre corchetes en text.
 Si dudas del dialogo, conserva exactamente current y marca uncertain=true con motivo.
 Una linea ASR vacia solo se rellena si la correspondencia es inequivoca.
-En el segundo pase revisa de forma critica el primer pase: tambien puedes
-restaurar asr si la primera correccion no esta respaldada por el PDF.
 Devuelve SOLO JSON con lines: una entrada por ID solicitado, en el mismo orden.
 Cada entrada contiene id (entero), text (texto corregido), uncertain (booleano),
 reason (brief explanation in English) y page (pagina del PDF desde 1, o 0 si no consta).
 Toda modificacion del dialogo requiere page > 0 y un motivo. No inventes referencias.
 Comprueba tambien el personaje que habla en CADA linea usando el PDF y el contexto.
 actor es el campo Actor actual; source_actor es su valor original y speaker_count
-es el numero de personajes requerido, inmutable en ambos pases. Un source_actor
+es el numero de personajes requerido y es inmutable. Un source_actor
 igual a "2" indica exactamente DOS personajes, nunca un personaje llamado "2".
 Para los nombres usa EXACTAMENTE la forma establecida en el MD de terminologia.
 Si no figura en el MD, romaniza los nombres propios y traduce las denominaciones
@@ -255,7 +253,6 @@ No fusiones ni dividas eventos para asignar actores. No uses comas, saltos ni ta
 ASS en Actor. Toda identificacion confirmada necesita actor_page > 0 y actor_reason.
 Si hay duda sobre cualquier personaje, conserva actor exactamente como esta y marca
 actor_uncertain=true con motivo; esto es independiente de uncertain para el dialogo.
-El segundo pase debe revisar tambien los actores asignados en el primero.
 Instrucciones de terminologia de la serie:
 {instructions}
 """
@@ -343,83 +340,28 @@ def parse_review(raw, rows, *, actor_aliases=None):
     return lines
 
 
-class ReviewResponseError(ValueError):
-    def __init__(self, diagnostics, raw=""):
-        self.diagnostics = diagnostics
-        self.raw = raw
-        super().__init__("Gemini response rejected: " + json.dumps(diagnostics, ensure_ascii=False))
-
-
-def _gemini_review_error(response, candidates):
-    candidate = candidates[0] if candidates else None
-    feedback = getattr(response, "prompt_feedback", None)
-    finish = getattr(candidate, "finish_reason", None)
-    block = getattr(feedback, "block_reason", None)
-    diagnostics = {
-        "finish_reason": str(getattr(finish, "name", finish) or "UNKNOWN").split(".")[-1],
-        "block_reason": str(getattr(block, "name", block) or "NONE").split(".")[-1],
-        "candidate_count": len(candidates or []),
-    }
-    for obj, field in ((candidate, "finish_message"), (feedback, "block_reason_message")):
-        value = getattr(obj, field, None)
-        if value:
-            diagnostics[field] = str(value)
-    usage = getattr(response, "usage_metadata", None)
-    if usage:
-        diagnostics["tokens"] = {field: int(getattr(usage, field, 0) or 0) for field in (
-            "prompt_token_count", "candidates_token_count", "thoughts_token_count")}
-    parts = getattr(getattr(candidate, "content", None), "parts", None) or []
-    raw = "".join(getattr(part, "text", "") or "" for part in parts
-                  if not getattr(part, "thought", False))
-    return ReviewResponseError(diagnostics, raw)
-
-
-def _review_request(core, engine, client, document, system, prompt, count, usage):
-    if engine == "gpt":
-        response = client.chat.completions.create(
-            model=core.OPENAI_MODEL,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": [
-                {"type": "file", "file": {"file_id": document.id}},
-                {"type": "text", "text": prompt}]}],
-            max_completion_tokens=12000,
-            response_format={"type": "json_schema", "json_schema": {
-                "name": "subtitle_verification", "strict": True, "schema": review_schema(count)}},
-        )
-        md = response.usage
-        if md:
-            pt, ct = int(md.prompt_tokens or 0), int(md.completion_tokens or 0)
-            usage.prompt_tokens += pt
-            usage.completion_tokens += ct
-            usage.cost_usd += core.estimate_cost(engine, pt, ct)
-        else:
-            core._warn_missing_usage(engine)
-        choice = response.choices[0]
-        if choice.finish_reason != "stop" or getattr(choice.message, "refusal", None):
-            raise ValueError(f"OpenAI response incomplete or refused: {choice.finish_reason}")
-        return choice.message.content or ""
-    response = client.models.generate_content(
-        model=core.GEMINI_MODEL,
-        contents=[core.google_genai_types.Part.from_uri(
-            file_uri=document.uri, mime_type="application/pdf"), prompt],
-        config=core.google_genai_types.GenerateContentConfig(
-            system_instruction=system, max_output_tokens=12000,
-            thinking_config=core.google_genai_types.ThinkingConfig(thinking_level="low"),
-            response_mime_type="application/json", response_json_schema=review_schema(count),
-        ),
+def _review_request(core, client, document, system, prompt, count, usage):
+    response = client.chat.completions.create(
+        model=core.OPENAI_MODEL,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": [
+            {"type": "file", "file": {"file_id": document.id}},
+            {"type": "text", "text": prompt}]}],
+        max_completion_tokens=12000,
+        response_format={"type": "json_schema", "json_schema": {
+            "name": "subtitle_verification", "strict": True, "schema": review_schema(count)}},
     )
-    md = getattr(response, "usage_metadata", None)
+    md = response.usage
     if md:
-        pt = int(md.prompt_token_count or 0)
-        ct = int(md.candidates_token_count or 0) + int(getattr(md, "thoughts_token_count", 0) or 0)
+        pt, ct = int(md.prompt_tokens or 0), int(md.completion_tokens or 0)
         usage.prompt_tokens += pt
         usage.completion_tokens += ct
-        usage.cost_usd += core.estimate_cost(engine, pt, ct)
+        usage.cost_usd += core.estimate_cost("gpt", pt, ct)
     else:
-        core._warn_missing_usage(engine)
-    candidates = getattr(response, "candidates", None)
-    if not candidates or str(candidates[0].finish_reason).split(".")[-1] != "STOP":
-        raise _gemini_review_error(response, candidates)
-    return response.text or ""
+        core._warn_missing_usage("gpt")
+    choice = response.choices[0]
+    if choice.finish_reason != "stop" or getattr(choice.message, "refusal", None):
+        raise ValueError(f"OpenAI response incomplete or refused: {choice.finish_reason}")
+    return choice.message.content or ""
 
 
 def validate_reference_pdf(pdf_path):
@@ -462,122 +404,84 @@ def verify_with_pdf(subs, pdf_path, lang, output_dir, *, series_name="", instruc
         temporary.replace(output_dir / "verification.json")
 
     system = REVIEW_SYSTEM.format(lang=lang, instructions=instructions)
-    for engine in ("gpt", "gemini"):
-        check_cancel(cancel_event)
-        key = f"verification_{engine}"
-        usage = core.ApiUsage(engine=key, model_name=core.OPENAI_MODEL if engine == "gpt" else core.GEMINI_MODEL)
-        usage_by_model[key] = usage
-        started = time.monotonic()
-        client = document = None
-        try:
-            client = core.get_openai_client() if engine == "gpt" else core.get_gemini_model(lang, series_name, "None")[1]
-            if engine == "gpt":
-                with pdf.open("rb") as handle:
-                    document = client.files.create(file=handle, purpose="user_data")
-            else:
-                document = client.files.upload(file=str(pdf), config={"mime_type": "application/pdf"})
-                deadline = time.monotonic() + 180
-                while str(document.state).split(".")[-1] == "PROCESSING":
-                    check_cancel(cancel_event)
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("Gemini timed out while processing the PDF.")
-                    time.sleep(0.5)
-                    document = client.files.get(name=document.name)
-                if str(document.state).split(".")[-1] != "ACTIVE":
-                    raise ValueError(f"Gemini could not read the PDF: {document.state}")
-            # Snapshot the pass so adjacent context is consistent across blocks.
-            rows = [{"id": index + 1, "start_ms": event.start, "end_ms": event.end,
-                     "actor": event.name, "source_actor": original_actors[index],
-                     "speaker_count": speaker_count(original_actors[index]),
-                     "asr": original[index], "current": event.text}
-                    for index, event in events]
-            completed = 0
+    check_cancel(cancel_event)
+    key = "verification_gpt"
+    usage = core.ApiUsage(engine=key, model_name=core.OPENAI_MODEL)
+    usage_by_model[key] = usage
+    started = time.monotonic()
+    client = document = None
+    try:
+        client = core.get_openai_client()
+        with pdf.open("rb") as handle:
+            document = client.files.create(file=handle, purpose="user_data")
+        # Snapshot the pass so adjacent context is consistent across blocks.
+        rows = [{"id": index + 1, "start_ms": event.start, "end_ms": event.end,
+                 "actor": event.name, "source_actor": original_actors[index],
+                 "speaker_count": speaker_count(original_actors[index]),
+                 "asr": original[index], "current": event.text}
+                for index, event in events]
+        completed = 0
 
-            def process_chunk(start, end):
-                nonlocal completed
+        batch_size = 40
+        for start in range(0, len(rows), batch_size):
+            end = min(start + batch_size, len(rows))
+            check_cancel(cancel_event)
+            chunk = rows[start:end]
+            prompt = json.dumps(
+                {"lines": chunk, "context_only": rows[max(0, start - 3):start] + rows[end:end + 3]},
+                ensure_ascii=False,
+            )
+            for attempt in range(1, 4):
                 check_cancel(cancel_event)
-                chunk = rows[start:end]
-                prompt = json.dumps({"pass": 1 if engine == "gpt" else 2,
-                    "lines": chunk, "context_only": rows[max(0, start - 3):start] + rows[end:end + 3]},
-                    ensure_ascii=False)
-                for attempt in range(1, 4):
+                record = {"engine": "gpt", "ids": [row["id"] for row in chunk], "attempt": attempt}
+                raw = ""
+                request_started = time.monotonic()
+                print(f"[Verification gpt] Checking ASS lines {chunk[0]['id']}-{chunk[-1]['id']} "
+                      f"({len(chunk)} lines), attempt {attempt}/3.")
+                try:
+                    raw = _review_request(core, client, document, system, prompt, len(chunk), usage)
+                    record["raw"] = raw
+                    result = parse_review(raw, chunk, actor_aliases=aliases)
+                    record["lines"] = result
+                except Exception as exc:
                     check_cancel(cancel_event)
-                    record = {"engine": engine, "ids": [row["id"] for row in chunk], "attempt": attempt}
-                    raw = ""
-                    request_started = time.monotonic()
-                    print(f"[Verification {engine}] Checking ASS lines {chunk[0]['id']}-{chunk[-1]['id']} "
-                          f"({len(chunk)} lines), attempt {attempt}/3.")
-                    try:
-                        raw = _review_request(core, engine, client, document, system,
-                                              prompt, len(chunk), usage)
-                        record["raw"] = raw
-                        result = parse_review(raw, chunk, actor_aliases=aliases)
-                        record["lines"] = result
-                    except Exception as exc:
-                        check_cancel(cancel_event)
-                        blocked = truncated = False
-                        if isinstance(exc, ReviewResponseError):
-                            record["diagnostics"] = exc.diagnostics
-                            raw = exc.raw
-                            finish = exc.diagnostics.get("finish_reason")
-                            block = exc.diagnostics.get("block_reason", "NONE")
-                            blocked = (block not in {"NONE", "BLOCK_REASON_UNSPECIFIED"} or finish in {
-                                "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"})
-                            truncated = finish == "MAX_TOKENS"
-                        split = (engine == "gemini" and len(chunk) > 1 and not blocked
-                                 and (truncated or (attempt == 3 and isinstance(exc, ValueError))))
-                        record.update(error=str(exc), raw=raw,
-                                      elapsed_seconds=time.monotonic() - request_started)
-                        if split:
-                            record["action"] = "split"
-                        report["attempts"].append(record)
-                        save_report()
-                        if split:
-                            middle = start + len(chunk) // 2
-                            print(f"[Verification gemini] Splitting failed {len(chunk)}-line block "
-                                  f"into {middle - start} + {end - middle} lines: {exc}")
-                            process_chunk(start, middle)
-                            process_chunk(middle, end)
-                            return
-                        if blocked or attempt == 3:
-                            raise RuntimeError(f"Verification {engine} failed. See verification.json; workflow stopped.") from exc
-                        print(f"[Verification {engine}] Invalid block; retry {attempt + 1}/3: {exc}")
-                        continue
-                    record["elapsed_seconds"] = time.monotonic() - request_started
+                    record.update(error=str(exc), raw=raw,
+                                  elapsed_seconds=time.monotonic() - request_started)
                     report["attempts"].append(record)
                     save_report()
-                    check_cancel(cancel_event)
-                    for line in result:
-                        subs[line["id"] - 1].text = line["text"]
-                        subs[line["id"] - 1].name = line["actor"]
-                        if line["actor_uncertain"]:
-                            print(f"[Verification {engine}] Actor unresolved on ASS line {line['id']}: "
-                                  f"{line['actor_reason']}")
-                    subs.save(str(output_dir / f"{key}_partial.ass"), encoding="utf-8-sig")
-                    completed += len(chunk)
-                    print(f"[Verification {engine}] {completed}/{len(rows)} lines; "
-                          f"block {record['elapsed_seconds']:.1f} s; "
-                          f"elapsed {time.monotonic() - started:.1f} s.")
-                    return
+                    if attempt == 3:
+                        raise RuntimeError("Verification gpt failed. See verification.json; workflow stopped.") from exc
+                    print(f"[Verification gpt] Invalid block; retry {attempt + 1}/3: {exc}")
+                    continue
+                record["elapsed_seconds"] = time.monotonic() - request_started
+                report["attempts"].append(record)
+                save_report()
+                check_cancel(cancel_event)
+                for line in result:
+                    subs[line["id"] - 1].text = line["text"]
+                    subs[line["id"] - 1].name = line["actor"]
+                    if line["actor_uncertain"]:
+                        print(f"[Verification gpt] Actor unresolved on ASS line {line['id']}: "
+                              f"{line['actor_reason']}")
+                subs.save(str(output_dir / f"{key}_partial.ass"), encoding="utf-8-sig")
+                completed += len(chunk)
+                print(f"[Verification gpt] {completed}/{len(rows)} lines; "
+                      f"block {record['elapsed_seconds']:.1f} s; "
+                      f"elapsed {time.monotonic() - started:.1f} s.")
+                break
 
-            batch_size = 10 if engine == "gemini" else 40
-            for start in range(0, len(rows), batch_size):
-                process_chunk(start, min(start + batch_size, len(rows)))
-            subs.save(str(output_dir / f"{key}.ass"), encoding="utf-8-sig")
-        finally:
-            core._record_phase_time(phase_timings, key, time.monotonic() - started)
-            save_report()
-            if document is not None:
-                try:
-                    if engine == "gpt":
-                        client.files.delete(document.id)
-                    else:
-                        client.files.delete(name=document.name)
-                except Exception as exc:
-                    print(f"[Verification] Could not delete the temporary PDF from {engine}: {exc}")
-            if client is not None and hasattr(client, "close"):
-                try:
-                    client.close()
-                except Exception as exc:
-                    print(f"[Verification] Could not close the client for {engine}: {exc}")
+        subs.save(str(output_dir / f"{key}.ass"), encoding="utf-8-sig")
+    finally:
+        core._record_phase_time(phase_timings, key, time.monotonic() - started)
+        save_report()
+        if document is not None:
+            try:
+                client.files.delete(document.id)
+            except Exception as exc:
+                print(f"[Verification] Could not delete the temporary PDF from OpenAI: {exc}")
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception as exc:
+                print(f"[Verification] Could not close the client for OpenAI: {exc}")
     return subs

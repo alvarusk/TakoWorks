@@ -1,4 +1,4 @@
-# TakoWorks (v1.118.0)
+# TakoWorks (v1.119.0)
 
 Toolkit for transcribing, romanizing, translating, and reviewing ASS subtitle files for Japanese and Chinese. Generates per-model ASS files, summary HTML, and optionally logs costs to Supabase.
 
@@ -57,14 +57,14 @@ one batch, retaining the input ASS timings, styles, actors, and other events.
 The original ASS is never overwritten. `legacy` keeps the previous ASR behavior;
 the CLI still defaults to that engine for compatibility.
 
-Enable **Verify episode PDF** and select the episode PDF to run OpenAI followed
-by Gemini before romaji/pinyin, contextual notes, translations, HTML, and Final
-Pass. Both verification passes use the same model constants and API keys as
-translations, independently of the selected translation checkboxes. PDF
+Enable **Verify transcript and actors against PDF with ChatGPT** and select the
+episode PDF. Verification runs before romaji/pinyin, contextual notes,
+translations, HTML, and Final Pass. It uses the same OpenAI model and API key as
+GPT translation, independently of the selected translation checkboxes. PDF
 verification also works with **Ignore transcription** for an already transcribed
-ASS. It only changes non-comment `Gen_` events. Both providers receive the actual
-PDF, including scanned pages, rather than only extracted text. PDFs must be
-smaller than 50 MiB and the configured models must support PDF/image input.
+ASS. It only changes non-comment `Gen_` events. OpenAI receives the actual PDF,
+including scanned pages. PDFs must be smaller than 50 MiB and the configured
+model must support PDF/image input.
 
 ```bash
 python -m takoworks.modules.transcriber.core input.ass episode.mkv --lang ja \
@@ -74,19 +74,18 @@ python -m takoworks.modules.transcriber.core input.ass episode.mkv --lang ja \
 ```
 
 Each run creates `<base>_initial_<run-id>/` containing `transcribed.ass`,
-`verification_gpt.ass`, `verification_gemini.ass`, and `annotated.ass`.
+`verification_gpt.ass`, and `annotated.ass`.
 `verification.json` records every returned attempt, corrections, cited PDF pages,
 uncertainties, token usage, and estimated USD costs. Partial ASS files preserve
 completed verification blocks if a later block fails. Invalid, blocked, or
 truncated responses are retried up to three times; an exhausted block stops the
 workflow before annotations/translations. Uncertain lines retain their current
 text. Page citations are model-provided evidence to review, not a guarantee of
-correctness. Temporary provider PDF uploads are deleted after each pass.
+correctness. The temporary PDF upload is deleted after verification.
 
-Verification costs use the existing `cost_per_1k.gpt` / `cost_per_1k.gemini`
-rates, include usage from rejected responses and Gemini thinking tokens, and
-appear separately as `verification_gpt` / `verification_gemini` in the total and
-Supabase. These charges are persisted even if verification fails or is cancelled.
+Verification costs use the existing `cost_per_1k.gpt` rates, include usage from
+rejected responses, and appear as `verification_gpt` in the total and Supabase.
+These charges are persisted even if verification fails or is cancelled.
 Local Purfview transcription has no API charge. Costs remain estimates based on
 configured rates; no real provider requests are needed to run the unit tests.
 

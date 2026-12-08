@@ -130,7 +130,6 @@ DISPLAY_NAMES = {
     "romanization": "Romanization (DeepSeek V4.1 Flash)",
     "final_pass": "Final Pass",
     "verification_gpt": "PDF verification (OpenAI)",
-    "verification_gemini": "PDF verification (Gemini)",
 }
 
 # Alias aceptados en --models (CLI/GUI). Se normalizan a claves internas:
@@ -649,7 +648,7 @@ def log_time_cost_breakdown_v2(
     print(f"Context notes: {_format_elapsed(context_seconds)}; {_format_cost(context_note_usage.cost_usd)}")
     print(f"Romanization: {_format_elapsed(roman_seconds)}; {_format_cost(romanization_usage.cost_usd)}")
 
-    for key in ("verification_gpt", "verification_gemini", "gpt", "claude", "gemini", "deepseek", "final_pass"):
+    for key in ("verification_gpt", "gpt", "claude", "gemini", "deepseek", "final_pass"):
         if key not in model_timings and key not in usage_by_model:
             continue
         usage = usage_by_model.get(key, ApiUsage(engine=key, model_name=""))
@@ -3153,7 +3152,7 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
                         help="ASR engine; purfview uses large-v3-turbo on non-comment Gen_ lines.")
     parser.add_argument("--purfview-exe", default="", help="Path to faster-whisper-xxl.exe.")
     parser.add_argument("--reference-pdf", default="",
-                        help="Episode PDF: verify transcript and actors with OpenAI, then Gemini, before annotations.")
+                        help="Episode PDF: verify transcript and actors with ChatGPT before annotations.")
     parser.add_argument(
         "--out-dir",
         help="Folder where the output files (.ass, .html) will be saved. "
@@ -3285,8 +3284,8 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
 
         if args.reference_pdf:
             validate_reference_pdf(args.reference_pdf)
-            if not OPENAI_API_KEY or not GEMINI_API_KEY or google_genai is None:
-                raise ValueError("Both verification passes require OpenAI and Gemini API keys and google-genai.")
+            if not OPENAI_API_KEY:
+                raise ValueError("Transcript verification requires an OpenAI API key.")
         check_cancel(cancel_event)
         stage_dir = os.path.join(out_dir, f"{base_name}_initial_{run_id[:8]}")
         os.makedirs(stage_dir, exist_ok=False)

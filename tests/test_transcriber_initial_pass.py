@@ -36,11 +36,8 @@ def fake_clients(monkeypatch):
     gpt = NS(files=NS(
         create=lambda **kw: uploaded.append(("gpt", kw["purpose"])) or NS(id="gpt-file"),
         delete=lambda id: deleted.append(("gpt", id))), close=lambda: closed.append("gpt"))
-    gemini = NS(files=NS(
-        upload=lambda **kw: uploaded.append(("gemini", kw["config"])) or NS(name="gemini-file", uri="uri", state="ACTIVE"),
-        delete=lambda **kw: deleted.append(("gemini", kw["name"]))), close=lambda: closed.append("gemini"))
     monkeypatch.setattr(core, "get_openai_client", lambda: gpt)
-    monkeypatch.setattr(core, "get_gemini_model", lambda *args: ("google-genai", gemini, "unused"))
+    monkeypatch.setattr(core, "get_gemini_model", lambda *args: pytest.fail("Verification called Gemini"))
     return uploaded, deleted, closed
 
 
@@ -299,36 +296,31 @@ def test_verification_assigns_md_actors_and_preserves_original_speaker_count(mon
     instructions = "| Original | Spanish |\n| --- | --- |\n| ケロロ | Keroro |\n| ギロロ | Giroro |"
     calls = []
 
-    def request(core, engine, client, document, system, prompt, count, usage):
+    def request(core, client, document, system, prompt, count, usage):
         payload = json.loads(prompt)
-        calls.append((engine, payload))
+        calls.append(payload)
         assert instructions in system
         assert payload["lines"][1]["source_actor"] == "2"
         assert payload["lines"][1]["speaker_count"] == 2
-        if engine == "gemini":
-            assert payload["lines"][0]["actor"] == "Keroro"
-            assert payload["lines"][1]["actor"] == "Keroro; Giroro"
         return json.dumps({"lines": [dict(id=row["id"], text=row["current"], uncertain=True,
             reason="Transcript unchanged", page=0,
-            actor="ケロロ" if n == 0 else ("ケロロ;ギロロ" if engine == "gpt" else "Giroro; Keroro"),
+            actor="ケロロ" if n == 0 else "ケロロ;ギロロ",
             actor_uncertain=False, actor_reason="PDF identifies the speakers in dialogue order", actor_page=2)
             for n, row in enumerate(payload["lines"])]})
 
     monkeypatch.setattr(initial, "_review_request", request)
     initial.verify_with_pdf(subs, pdf_file(tmp_path), "ja", tmp_path, instructions=instructions)
-    assert [engine for engine, _ in calls] == ["gpt", "gemini"]
-    for filename, actors in (("verification_gpt.ass", ("Keroro", "Keroro; Giroro")),
-                             ("verification_gemini.ass", ("Keroro", "Giroro; Keroro"))):
-        saved = core.pysubs2.load(str(tmp_path / filename))
-        assert saved[0].name == actors[0] and saved[3].name == actors[1]
-        for i, (before, after) in enumerate(zip(original, saved)):
-            expected = before.as_dict()
-            if i in (0, 3):
-                expected["name"] = actors[0 if i == 0 else 1]
-            assert after.as_dict() == expected
+    assert len(calls) == 1
+    saved = core.pysubs2.load(str(tmp_path / "verification_gpt.ass"))
+    assert saved[0].name == "Keroro" and saved[3].name == "Keroro; Giroro"
+    for i, (before, after) in enumerate(zip(original, saved)):
+        expected = before.as_dict()
+        if i in (0, 3):
+            expected["name"] = saved[i].name
+        assert after.as_dict() == expected
     report = json.loads((tmp_path / "verification.json").read_text(encoding="utf-8"))
     assert report["source_actors"][1] == dict(id=4, actor="2", speaker_count=2)
-    assert report["attempts"][-1]["lines"][1]["actor"] == "Giroro; Keroro"
+    assert report["attempts"][-1]["lines"][1]["actor"] == "Keroro; Giroro"
 
 
 def test_review_schema_requires_actor_evidence():
@@ -336,37 +328,37 @@ def test_review_schema_requires_actor_evidence():
     assert {"actor", "actor_uncertain", "actor_reason", "actor_page"} <= set(item["required"])
 
 
-def test_two_passes_use_previous_corrections_and_keep_non_targets(monkeypatch, tmp_path):
+def test_chatgpt_corrects_transcript_and_keeps_non_targets(monkeypatch, tmp_path):
     uploaded, deleted, closed = fake_clients(monkeypatch)
     subs = episode()
     original = copy.deepcopy(subs)
     calls, usage, timings = [], {}, {}
 
-    def request(core, engine, client, document, system, prompt, count, accumulator):
+    def request(core, client, document, system, prompt, count, accumulator):
         payload = json.loads(prompt)
-        calls.append((engine, payload))
+        calls.append(payload)
         accumulator.prompt_tokens += 100
         accumulator.cost_usd += .1
-        return corrected(payload["lines"], "_" + engine)
+        return corrected(payload["lines"], "_gpt")
 
     monkeypatch.setattr(initial, "_review_request", request)
     initial.verify_with_pdf(subs, pdf_file(tmp_path), "ja", tmp_path / "stages",
                             usage_by_model=usage, phase_timings=timings)
-    assert [call[0] for call in calls] == ["gpt", "gemini"]
-    assert calls[1][1]["lines"][0]["current"] == "raw_gpt"
-    assert calls[1][1]["lines"][0]["asr"] == "raw"
-    assert [row["id"] for row in calls[1][1]["lines"]] == [1, 4]
-    assert subs[0].text == "raw_gpt_gemini"
+    assert len(calls) == 1
+    assert calls[0]["lines"][0]["current"] == calls[0]["lines"][0]["asr"] == "raw"
+    assert [row["id"] for row in calls[0]["lines"]] == [1, 4]
+    assert subs[0].text == "raw_gpt"
     assert subs[1:3] == original[1:3]
     assert subs[0].start == original[0].start and subs[0].name == "A"
-    assert len(uploaded) == len(deleted) == len(closed) == 2
-    assert set(timings) == {"verification_gpt", "verification_gemini"}
-    assert sum(value.cost_usd for value in usage.values()) == pytest.approx(.2)
+    assert len(uploaded) == len(deleted) == len(closed) == 1
+    assert set(timings) == {"verification_gpt"}
+    assert sum(value.cost_usd for value in usage.values()) == pytest.approx(.1)
     saved = json.loads((tmp_path / "stages/verification.json").read_text(encoding="utf-8"))
-    assert len(saved["attempts"]) == 2
-    assert saved["usage"]["verification_gemini"]["prompt_tokens"] == 100
+    assert [attempt["engine"] for attempt in saved["attempts"]] == ["gpt"]
+    assert set(saved["usage"]) == {"verification_gpt"}
+    assert saved["usage"]["verification_gpt"]["prompt_tokens"] == 100
     assert (tmp_path / "stages/verification_gpt.ass").is_file()
-    assert (tmp_path / "stages/verification_gemini.ass").is_file()
+    assert not (tmp_path / "stages/verification_gemini.ass").exists()
 
 
 def test_bad_review_retries_then_stops_and_keeps_billed_usage(monkeypatch, tmp_path):
@@ -374,7 +366,7 @@ def test_bad_review_retries_then_stops_and_keeps_billed_usage(monkeypatch, tmp_p
     subs = episode()
     usage = {}
 
-    def request(core, engine, client, document, system, prompt, count, accumulator):
+    def request(core, client, document, system, prompt, count, accumulator):
         accumulator.prompt_tokens += 15
         return '{"lines": []}'
 
@@ -394,7 +386,7 @@ def test_cancellation_after_response_keeps_usage_and_releases_upload(monkeypatch
     subs = episode()
     usage, cancel = {}, threading.Event()
 
-    def request(core, engine, client, document, system, prompt, count, accumulator):
+    def request(core, client, document, system, prompt, count, accumulator):
         accumulator.prompt_tokens += 30
         cancel.set()
         return corrected(json.loads(prompt)["lines"], "_changed")
@@ -417,77 +409,26 @@ def test_multiple_blocks_keep_exact_ids_and_pass_context(monkeypatch, tmp_path):
                                         text=f"source {index}", style="Gen_Main"))
     calls = []
 
-    def request(core, engine, client, document, system, prompt, count, accumulator):
+    def request(core, client, document, system, prompt, count, accumulator):
         payload = json.loads(prompt)
-        calls.append((engine, payload))
+        calls.append(payload)
         assert not set(row["id"] for row in payload["lines"]) & set(row["id"] for row in payload["context_only"])
-        return corrected(payload["lines"], "_" + engine)
+        return corrected(payload["lines"], "_gpt")
 
     monkeypatch.setattr(initial, "_review_request", request)
     initial.verify_with_pdf(subs, pdf_file(tmp_path), "ja", tmp_path)
-    assert [(engine, len(payload["lines"])) for engine, payload in calls] == [
-        ("gpt", 40), ("gpt", 1), ("gemini", 10), ("gemini", 10),
-        ("gemini", 10), ("gemini", 10), ("gemini", 1)]
-    assert calls[1][1]["lines"][0]["id"] == len(subs)
-    assert all(event.text.endswith("_gpt_gemini") for _, event in initial.eligible_events(subs))
+    assert [len(payload["lines"]) for payload in calls] == [40, 1]
+    assert calls[1]["lines"][0]["id"] == len(subs)
+    assert all(event.text.endswith("_gpt") for _, event in initial.eligible_events(subs))
 
 
-def test_gemini_truncation_splits_blocks_without_repeating_accepted_lines(monkeypatch, tmp_path):
-    fake_clients(monkeypatch)
-    subs = episode()
-    for index in range(8):
-        subs.append(core.pysubs2.SSAEvent(start=4000 + index * 1000, end=5000 + index * 1000,
-                                        text=f"line {index}", style="Gen_Main"))
-    calls = []
-
-    def request(core, engine, client, document, system, prompt, count, usage):
-        payload = json.loads(prompt)
-        rows = payload["lines"]
-        calls.append((engine, len(rows)))
-        assert not {r["id"] for r in rows} & {r["id"] for r in payload["context_only"]}
-        usage.prompt_tokens += 1
-        if engine == "gemini" and len(rows) > 3:
-            raise initial.ReviewResponseError({"finish_reason": "MAX_TOKENS", "block_reason": "NONE"})
-        return corrected(rows, "_" + engine)
-
-    monkeypatch.setattr(initial, "_review_request", request)
-    initial.verify_with_pdf(subs, pdf_file(tmp_path), "ja", tmp_path)
-    assert calls == [("gpt", 10), ("gemini", 10), ("gemini", 5), ("gemini", 2),
-                     ("gemini", 3), ("gemini", 5), ("gemini", 2), ("gemini", 3)]
-    report = json.loads((tmp_path / "verification.json").read_text(encoding="utf-8"))
-    assert sum(a.get("action") == "split" for a in report["attempts"]) == 3
-    accepted = [r["id"] for a in report["attempts"] if a["engine"] == "gemini" and "lines" in a for r in a["lines"]]
-    assert accepted == [i + 1 for i, _ in initial.eligible_events(subs)]
-    assert report["usage"]["verification_gemini"]["prompt_tokens"] == 7
-    assert all(e.text.endswith("_gpt_gemini") for _, e in initial.eligible_events(subs))
-    assert (tmp_path / "verification_gemini.ass").is_file()
-
-
-def test_gemini_content_block_stops_without_repeated_or_split_requests(monkeypatch, tmp_path):
-    fake_clients(monkeypatch)
-    calls = []
-
-    def request(core, engine, client, document, system, prompt, count, usage):
-        calls.append(engine)
-        if engine == "gemini":
-            raise initial.ReviewResponseError({"finish_reason": "SAFETY", "block_reason": "NONE"})
-        return corrected(json.loads(prompt)["lines"], "_gpt")
-
-    monkeypatch.setattr(initial, "_review_request", request)
-    with pytest.raises(RuntimeError, match="Verification gemini failed"):
-        initial.verify_with_pdf(episode(), pdf_file(tmp_path), "ja", tmp_path)
-    assert calls == ["gpt", "gemini"]
-    assert (tmp_path / "verification_gpt.ass").is_file()
-    assert not (tmp_path / "verification_gemini.ass").exists()
-
-
-def test_verification_removes_old_asr_timestamps_before_both_requests(monkeypatch, tmp_path):
+def test_verification_removes_old_asr_timestamps_before_request(monkeypatch, tmp_path):
     fake_clients(monkeypatch)
     subs = episode()
     subs[0].text = "[00:00.000 --> 00:00.700] one [00:00.700 --> 00:01.000] two"
     original = copy.deepcopy(subs)
 
-    def request(core, engine, client, document, system, prompt, count, usage):
+    def request(core, client, document, system, prompt, count, usage):
         rows = json.loads(prompt)["lines"]
         assert rows[0]["asr"] == rows[0]["current"] == "one two"
         return json.dumps({"lines": [dict(id=r["id"], text=r["current"], uncertain=True,
@@ -496,98 +437,35 @@ def test_verification_removes_old_asr_timestamps_before_both_requests(monkeypatc
 
     monkeypatch.setattr(initial, "_review_request", request)
     initial.verify_with_pdf(subs, pdf_file(tmp_path), "ja", tmp_path)
-    for name in ("verification_gpt.ass", "verification_gemini.ass"):
-        result = core.pysubs2.load(str(tmp_path / name))
-        assert result[0].text == "one two"
-        assert result[0].start == original[0].start and result[0].end == original[0].end
-        assert result[1:3] == original[1:3]
+    result = core.pysubs2.load(str(tmp_path / "verification_gpt.ass"))
+    assert result[0].text == "one two"
+    assert result[0].start == original[0].start and result[0].end == original[0].end
+    assert result[1:3] == original[1:3]
 
 
-def test_provider_requests_reuse_translation_models_and_count_thoughts(monkeypatch):
+def test_openai_request_reuses_translation_model_and_counts_tokens(monkeypatch):
     calls = []
     monkeypatch.setattr(core, "estimate_cost", lambda engine, pt, ct: (pt + ct) / 100)
     response = NS(usage=NS(prompt_tokens=100, completion_tokens=25),
                   choices=[NS(finish_reason="stop", message=NS(content="{}", refusal=None))])
     client = NS(chat=NS(completions=NS(create=lambda **kw: calls.append(kw) or response)))
     usage = core.ApiUsage(engine="verification_gpt", model_name=core.OPENAI_MODEL)
-    initial._review_request(core, "gpt", client, NS(id="file"), "system", "prompt", 2, usage)
+    initial._review_request(core, client, NS(id="file"), "system", "prompt", 2, usage)
     assert calls[0]["model"] == core.OPENAI_MODEL
     assert calls[0]["messages"][1]["content"][0]["file"]["file_id"] == "file"
     assert "temperature" not in calls[0]
     assert usage.total_tokens == 125 and usage.cost_usd == 1.25
 
-    response = NS(usage_metadata=NS(prompt_token_count=100, candidates_token_count=20, thoughts_token_count=7),
-                  candidates=[NS(finish_reason="STOP")], text="{}")
-    client = NS(models=NS(generate_content=lambda **kw: calls.append(kw) or response))
-    usage = core.ApiUsage(engine="verification_gemini", model_name=core.GEMINI_MODEL)
-    initial._review_request(core, "gemini", client, NS(uri="https://example.com/pdf"), "system", "prompt", 2, usage)
-    assert calls[1]["model"] == core.GEMINI_MODEL
-    assert calls[1]["config"].response_mime_type == "application/json"
-    assert calls[1]["config"].thinking_config.thinking_level.lower() == "low"
-    assert usage.completion_tokens == 27 and usage.cost_usd == 1.27
 
 
-@pytest.mark.parametrize("finish_reason,block_reason", [
-    ("MAX_TOKENS", None), ("SAFETY", None), (None, "PROHIBITED_CONTENT"),
-])
-def test_gemini_rejection_reports_actual_reason_and_partial_text(monkeypatch, finish_reason, block_reason):
-    monkeypatch.setattr(core, "estimate_cost", lambda *args: .3)
-    response = NS(
-        usage_metadata=NS(prompt_token_count=50, candidates_token_count=20, thoughts_token_count=5),
-        prompt_feedback=NS(block_reason=block_reason, block_reason_message="Prompt rejected" if block_reason else None),
-        candidates=[NS(finish_reason=finish_reason, finish_message="Generation stopped",
-                       content=NS(parts=[NS(text="private thought", thought=True), NS(text='{"lines":')]))]
-                   if finish_reason else [],
-    )
-    client = NS(models=NS(generate_content=lambda **kw: response))
-    usage = core.ApiUsage(engine="verification_gemini", model_name="model")
-    with pytest.raises(initial.ReviewResponseError) as exc:
-        initial._review_request(core, "gemini", client, NS(uri="https://example.com/pdf"), "sys", "p", 1, usage)
-    error = exc.value
-    assert error.diagnostics["finish_reason"] == (finish_reason or "UNKNOWN")
-    assert error.diagnostics["block_reason"] == (block_reason or "NONE")
-    assert error.diagnostics["tokens"]["thoughts_token_count"] == 5
-    assert (finish_reason or block_reason) in str(error)
-    assert error.raw == ('{"lines":' if finish_reason else "")
-    assert usage.completion_tokens == 25 and usage.cost_usd == .3
-
-
-def test_gemini_diagnostics_survive_retries_in_report(monkeypatch, tmp_path, capsys):
-    fake_clients(monkeypatch)
-    diagnostics = {"finish_reason": "MAX_TOKENS", "block_reason": "NONE"}
-
-    def request(core, engine, client, document, system, prompt, count, usage):
-        if engine == "gpt":
-            return corrected(json.loads(prompt)["lines"], "_gpt")
-        raise initial.ReviewResponseError(diagnostics, '{"lines":')
-
-    monkeypatch.setattr(initial, "_review_request", request)
-    with pytest.raises(RuntimeError, match="Verification gemini failed"):
-        initial.verify_with_pdf(episode(), pdf_file(tmp_path), "ja", tmp_path)
-    report = json.loads((tmp_path / "verification.json").read_text(encoding="utf-8"))
-    failures = [attempt for attempt in report["attempts"] if attempt["engine"] == "gemini"]
-    assert len(failures) == 4
-    assert failures[0]["action"] == "split"
-    assert all(attempt["diagnostics"] == diagnostics and attempt["raw"] == '{"lines":' for attempt in failures)
-    assert (tmp_path / "verification_gpt.ass").is_file()
-    assert not (tmp_path / "verification_gemini.ass").exists()
-    log = capsys.readouterr().out
-    assert "[Verification gemini] Invalid block; retry 2/3" in log
-    assert "MAX_TOKENS" in log
-
-
-@pytest.mark.parametrize("engine", ["gpt", "gemini"])
-def test_truncated_requests_are_billed_before_rejection(monkeypatch, engine):
+def test_truncated_request_is_billed_before_rejection(monkeypatch):
     monkeypatch.setattr(core, "estimate_cost", lambda *args: .3)
     response = NS(usage=NS(prompt_tokens=50, completion_tokens=25),
-                  choices=[NS(finish_reason="length", message=NS(content="partial"))],
-                  usage_metadata=NS(prompt_token_count=50, candidates_token_count=20, thoughts_token_count=5),
-                  candidates=[NS(finish_reason="MAX_TOKENS")])
-    client = NS(chat=NS(completions=NS(create=lambda **kw: response)),
-                models=NS(generate_content=lambda **kw: response))
-    usage = core.ApiUsage(engine=engine, model_name="model")
+                  choices=[NS(finish_reason="length", message=NS(content="partial"))])
+    client = NS(chat=NS(completions=NS(create=lambda **kw: response)))
+    usage = core.ApiUsage(engine="verification_gpt", model_name=core.OPENAI_MODEL)
     with pytest.raises(ValueError):
-        initial._review_request(core, engine, client, NS(id="file", uri="https://example.com/pdf"), "sys", "p", 1, usage)
+        initial._review_request(core, client, NS(id="file"), "sys", "p", 1, usage)
     assert usage.total_tokens == 75 and usage.cost_usd == .3
 
 
@@ -599,7 +477,8 @@ def test_cli_chains_initial_workflow_before_annotations_and_counts_costs_once(mo
     pdf = pdf_file(tmp_path)
     calls, persisted = [], []
     monkeypatch.setattr(core, "OPENAI_API_KEY", "test")
-    monkeypatch.setattr(core, "GEMINI_API_KEY", "test")
+    monkeypatch.setattr(core, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(core, "google_genai", None)
 
     def asr(*args, **kw):
         calls.append("asr")
@@ -607,12 +486,12 @@ def test_cli_chains_initial_workflow_before_annotations_and_counts_costs_once(mo
 
     def verify(subs, *args, **kw):
         calls.append("verify")
-        subs[0].text = "corrected twice"
+        subs[0].text = "corrected"
         kw["usage_by_model"]["verification_gpt"] = core.ApiUsage("verification_gpt", core.OPENAI_MODEL, 10, 5, .2)
         return subs
 
     def annotate(subs, *args, **kw):
-        assert subs[0].text == "corrected twice"
+        assert subs[0].text == "corrected"
         calls.append("annotations")
         return subs
 
@@ -631,7 +510,7 @@ def test_cli_chains_initial_workflow_before_annotations_and_counts_costs_once(mo
     def final_review(source_path, translations, output_path, **kwargs):
         calls.append("final")
         assert Path(source_path) == tmp_path / f"input_{lang}_asr.ass"
-        assert core.pysubs2.load(source_path)[0].text == "corrected twice"
+        assert core.pysubs2.load(source_path)[0].text == "corrected"
         return dict(prompt_tokens=5, completion_tokens=2, cost_usd=.1, elapsed_seconds=.01)
 
     monkeypatch.setattr(final_pass, "run_final_pass", final_review)
@@ -650,7 +529,6 @@ def test_cli_persists_verification_costs_when_verification_fails(monkeypatch, tm
     source = tmp_path / "input.ass"
     episode().save(str(source))
     monkeypatch.setattr(core, "OPENAI_API_KEY", "test")
-    monkeypatch.setattr(core, "GEMINI_API_KEY", "test")
     persisted = []
 
     def fail(subs, *args, **kw):
