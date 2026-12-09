@@ -280,7 +280,7 @@ def test_uncertain_actor_preserves_two_speaker_marker():
     assert result[0]["actor"] == "2"
 
 
-@pytest.mark.parametrize("actor", ["Profesor", "Azumaya Koyuki", "Señor Martínez"])
+@pytest.mark.parametrize("actor", ["Profesor", "Koyuki", "María José"])
 def test_new_actor_can_be_spanish_or_romanized(actor):
     result = initial.parse_review(json.dumps({"lines": [actor_review_line(actor)]}),
                                   [dict(id=1, current="raw", actor="", speaker_count=1)])
@@ -293,18 +293,23 @@ def test_verification_assigns_md_actors_and_preserves_original_speaker_count(mon
     subs[0].name = ""
     subs[3].name = "2"
     original = copy.deepcopy(subs)
-    instructions = "| Original | Spanish |\n| --- | --- |\n| ケロロ | Keroro |\n| ギロロ | Giroro |"
+    instructions = (
+        "| Original | Spanish |\n| --- | --- |\n| ケロロ | Keroro |\n"
+        "| giroro | Corporal Giroro |"
+    )
     calls = []
 
     def request(core, client, document, system, prompt, count, usage):
         payload = json.loads(prompt)
         calls.append(payload)
         assert instructions in system
+        assert "solo el nombre de pila" in system
+        assert "Omite apellidos y tratamientos" in system
         assert payload["lines"][1]["source_actor"] == "2"
         assert payload["lines"][1]["speaker_count"] == 2
         return json.dumps({"lines": [dict(id=row["id"], text=row["current"], uncertain=True,
             reason="Transcript unchanged", page=0,
-            actor="ケロロ" if n == 0 else "ケロロ;ギロロ",
+            actor="ケロロ" if n == 0 else "ケロロ;giroro",
             actor_uncertain=False, actor_reason="PDF identifies the speakers in dialogue order", actor_page=2)
             for n, row in enumerate(payload["lines"])]})
 

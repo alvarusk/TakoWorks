@@ -241,8 +241,12 @@ Comprueba tambien el personaje que habla en CADA linea usando el PDF y el contex
 actor es el campo Actor actual; source_actor es su valor original y speaker_count
 es el numero de personajes requerido y es inmutable. Un source_actor
 igual a "2" indica exactamente DOS personajes, nunca un personaje llamado "2".
-Para los nombres usa EXACTAMENTE la forma establecida en el MD de terminologia.
-Si no figura en el MD, romaniza los nombres propios y traduce las denominaciones
+En Actor, escribe solo el nombre de pila que identifica al hablante en el PDF.
+Omite apellidos y tratamientos aunque figuren en el PDF o en el MD de terminologia
+(por ejemplo, Tanaka Haru se escribe Haru). Si el PDF usa un alias o mononimo para
+la escena, conserva ese rotulo breve. Usa el MD para su grafia, incluida cualquier
+forma indicada expresamente para Actor, sin ampliarla a nombre y apellido.
+Si no figura en el MD, romaniza el nombre o alias y traduce las denominaciones
 descriptivas al espanol (por ejemplo, Profesor o Soldado). No uses escritura japonesa
 o china en Actor. No inventes nombres para voces que no puedas identificar.
 Devuelve actor (cadena), actor_uncertain (booleano), actor_reason (motivo breve en
@@ -277,7 +281,8 @@ def actor_name_aliases(instructions):
     for source, target in markdown_terminology_pairs(instructions):
         source, target = source.strip(" `*_"), target.strip(" `*_")
         if source and target and ";" not in target and not UNSAFE_ACTOR_RE.search(target):
-            aliases[source.casefold()] = target
+            short_form = re.search(rf"(?<!\w){re.escape(source)}(?!\w)", target, re.IGNORECASE)
+            aliases[source.casefold()] = short_form.group() if short_form else target
             aliases[target.casefold()] = target
     return aliases
 
