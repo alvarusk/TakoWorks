@@ -46,7 +46,6 @@ except Exception:
     requests = None
 
 import pysubs2
-import httpx
 import torch
 from pykakasi import kakasi
 from pypinyin import lazy_pinyin, Style
@@ -63,6 +62,14 @@ except Exception:  # pragma: no cover - fallback para entornos antiguos
     google_genai_types = None
 
 from typing import Callable, Optional, List
+
+_GEMINI_CONNECTION_ERRORS: tuple[type[Exception], ...] = (ConnectionError, TimeoutError, socket.gaierror)
+try:
+    from httpx import TransportError as _HttpTransportError
+except ImportError:
+    pass
+else:
+    _GEMINI_CONNECTION_ERRORS += (_HttpTransportError,)
 
 # Tipo de callback de progreso:
 # stage: "transcribir" / "romanizar" / "pulir"
@@ -2191,7 +2198,7 @@ def build_contextual_notes(
                     )
                 except Exception as e:
                     provider_unavailable = _api_status_code(e) in {401, 402, 403, 404, 429, 500, 502, 503, 504}
-                    connection_failed = isinstance(e, (httpx.TransportError, ConnectionError, TimeoutError, socket.gaierror))
+                    connection_failed = isinstance(e, _GEMINI_CONNECTION_ERRORS)
                     if not (provider_unavailable or connection_failed):
                         raise
                     print(f"[Context note] Gemini unavailable for this run: {e}")
