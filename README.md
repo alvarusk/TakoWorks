@@ -1,4 +1,4 @@
-# TakoWorks (v1.119.0)
+# TakoWorks (v1.120.0)
 
 Toolkit for transcribing, romanizing, translating, and reviewing ASS subtitle files for Japanese and Chinese. Generates per-model ASS files, summary HTML, and optionally logs costs to Supabase.
 
@@ -40,9 +40,10 @@ Toolkit for transcribing, romanizing, translating, and reviewing ASS subtitle fi
 python -m takoworks.modules.transcriber.core input.ass input.mp4 --lang ja|zh \
   --models gpt,claude,gemini,deepseek [--do-roman-morph] [--html]
 ```
-- Add only romaji/pinyin via DeepSeek to an existing ASS file:
+- Add only romaji/pinyin via GPT to an existing ASS file:
 ```bash
-python -m takoworks.modules.transcriber.core input.ass --skip-asr --do-roman-morph
+python -m takoworks.modules.transcriber.core input.ass --skip-asr --do-roman \
+  --romanization-provider gpt --models "" --lang ja --series "Series title" --source-type None
 ```
 - Useful transcriber flags: `--out-dir`, `--base-name`, `--pad-ms`, `--source-type`, `--series`
 
@@ -94,7 +95,7 @@ configured rates; no real provider requests are needed to run the unit tests.
 - Optional HTML summary with columns for original, romaji/pinyin, glosses, GPT, Claude, Gemini, and DeepSeek
 
 ## Models and Error Handling
-- Supported models: GPT-5.5 (OpenAI), Claude Opus 4.7, Gemini 3 Flash, and DeepSeek V4 Flash. Romaji/pinyin uses DeepSeek V4 Flash. Context notes use Claude Sonnet 4.6.
+- Translation models include GPT-6.2 Sol, Claude Opus 5.5, Gemini 4 Hydrogen, and DeepSeek V4.1 Flash. Romaji and pinyin default to GPT, with DeepSeek available as an option. Context notes use Gemini 3.6 Flash with Claude Sonnet 5.5 as a fallback when Gemini is unavailable.
 - If a key is missing or a model fails to initialize, the pipeline skips it and continues with the rest. The user is informed in the console and no output file is generated for that model.
 - Costs are calculated when the SDK returns usage data. If Supabase is configured, costs are written to the configured table.
 

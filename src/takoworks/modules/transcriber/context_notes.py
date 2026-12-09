@@ -179,7 +179,7 @@ def build_contextual_explanation_prompt(lang: str, lines: List[str], index: int)
         else "- En Vocabulario, escribe el hanzi seguido inmediatamente de su pinyin con tonos entre paréntesis y después su definición en español; formato: término (pinyin): definición.\n"
     )
     script_rule = (
-        "No escribas ninguna parte de la explicación en japonés, chino, hiragana, katakana, kanji ni romaji, salvo los términos originales que debas citar siguiendo la regla anterior."
+        "Escribe la sección Explicación íntegramente en español. Reserva las grafías y lecturas japonesas para la sección Vocabulario."
         if lang == "ja"
         else "Escribe la explicación en español de España. Puedes citar hanzi solo para definir palabras o expresiones relevantes, y cada cita debe llevar su pinyin entre paréntesis. No uses caracteres japoneses kana."
     )
@@ -242,7 +242,7 @@ def build_contextual_explanation_repair_prompt(lang: str, lines: List[str], inde
     target_label = "Línea japonesa objetivo" if lang == "ja" else "Línea china objetivo"
     note_text = _normalize_context_line(note)
     script_rule = (
-        "no incluir japonés, chino, hiragana, katakana, kanji ni romaji, salvo términos japoneses citados con su lectura en hiragana;"
+        "escribir la sección Explicación íntegramente en español y reservar las grafías y lecturas japonesas para Vocabulario;"
         if lang == "ja"
         else "no incluir kana ni caracteres japoneses; si conserva una palabra en hanzi, añadir inmediatamente su pinyin con tonos entre paréntesis;"
     )

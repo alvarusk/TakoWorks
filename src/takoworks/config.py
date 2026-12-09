@@ -8,6 +8,7 @@ from typing import Any, Dict
 from . import paths
 
 _REL_KEYS = {"ffmpeg_dir", "yomitoku_dir"}
+DEFAULT_ROMANIZATION_PROVIDER = "gpt"
 
 def _to_portable_path(p: str) -> str:
     if not p:
@@ -62,8 +63,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cost_per_1k": {
         "gpt": {"input": 0.002, "output": 0.01},
         "claude": {"input": 0.004, "output": 0.02},
-        "context_note": {"input": 0.002, "output": 0.01},
-        "gemini": {"input": 0.00075, "output": 0.00375},
+        "context_note": {"input": 0.00075, "output": 0.00375},
+        "gemini": {"input": 0.0015, "output": 0.0075},
         "deepseek": {"input": 0.00014, "output": 0.00028},
     },
 
@@ -76,6 +77,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "translator_glossary": "",
         "translator_instructions_md": "",
         "transcriber_instructions_md": "",
+        "transcriber_romanization_provider": DEFAULT_ROMANIZATION_PROVIDER,
         "translator_source_lang": "EN",
         "translator_final_pass": False,
         "transcriber_final_pass": False,

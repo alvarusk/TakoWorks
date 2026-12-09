@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from ...config import save_config
+from ...config import DEFAULT_ROMANIZATION_PROVIDER, save_config
 from .source_type import normalize_source_type
 
 SERIES_HISTORY_LIMIT = 25
@@ -83,6 +83,8 @@ class TranscriberPanel(ttk.Frame):
 
         self.v_skip_asr = tk.BooleanVar(value=True)
         self.v_do_roman = tk.BooleanVar(value=True)
+        saved_romanization = cfg["last"].get("transcriber_romanization_provider", DEFAULT_ROMANIZATION_PROVIDER)
+        self.romanization_provider_var = tk.StringVar(value="DeepSeek" if saved_romanization == "deepseek" else "GPT")
         self.v_context_note = tk.BooleanVar(value=True)
         self.v_html = tk.BooleanVar(value=True)
         self.v_final_pass = tk.BooleanVar(value=cfg["last"].get("transcriber_final_pass", False))
@@ -168,7 +170,13 @@ class TranscriberPanel(ttk.Frame):
         opts.pack(fill="x", pady=8)
 
         ttk.Checkbutton(opts, text="Ignore transcription (skip ASR; no video required)", variable=self.v_skip_asr, command=self._toggle_video).pack(anchor="w", padx=8, pady=2)
-        ttk.Checkbutton(opts, text="Add romaji/pinyin via DeepSeek", variable=self.v_do_roman).pack(anchor="w", padx=8, pady=2)
+        romanization_row = ttk.Frame(opts)
+        romanization_row.pack(anchor="w", padx=8, pady=2)
+        ttk.Checkbutton(romanization_row, text="Add romaji/pinyin", variable=self.v_do_roman).pack(side="left")
+        ttk.Combobox(
+            romanization_row, textvariable=self.romanization_provider_var,
+            values=("GPT", "DeepSeek"), state="readonly", width=10,
+        ).pack(side="left", padx=6)
         ttk.Checkbutton(opts, text="Add contextual note", variable=self.v_context_note).pack(anchor="w", padx=8, pady=2)
         ttk.Checkbutton(opts, text="Generate summary HTML", variable=self.v_html).pack(anchor="w", padx=8, pady=2)
         ttk.Checkbutton(opts, text="Final Pass", variable=self.v_final_pass).pack(anchor="w", padx=8, pady=2)
@@ -177,9 +185,9 @@ class TranscriberPanel(ttk.Frame):
         models.pack(fill="x", pady=8)
 
         rowm = ttk.Frame(models); rowm.pack(anchor="w", padx=8, pady=4)
-        ttk.Checkbutton(rowm, text="GPT-6.1 Sol", variable=self.v_gpt).pack(side="left", padx=6)
+        ttk.Checkbutton(rowm, text="GPT-6.2 Sol", variable=self.v_gpt).pack(side="left", padx=6)
         ttk.Checkbutton(rowm, text="Claude Opus 5.5", variable=self.v_claude).pack(side="left", padx=6)
-        ttk.Checkbutton(rowm, text="Gemini 3.8 Flash", variable=self.v_gemini).pack(side="left", padx=6)
+        ttk.Checkbutton(rowm, text="Gemini 4 Hydrogen", variable=self.v_gemini).pack(side="left", padx=6)
         ttk.Checkbutton(rowm, text="DeepSeek V4.1 Flash", variable=self.v_deepseek).pack(side="left", padx=6)
 
         btns = ttk.Frame(frm); btns.pack(fill="x", pady=10)
@@ -277,10 +285,10 @@ class TranscriberPanel(ttk.Frame):
             return
 
         models = []
-        if self.v_gpt.get(): models.append("GPT-6.1 Sol")
-        if self.v_claude.get(): models.append("Claude Opus 5.5")
-        if self.v_gemini.get(): models.append("Gemini 3.8 Flash")
-        if self.v_deepseek.get(): models.append("DeepSeek V4.1 Flash")
+        if self.v_gpt.get(): models.append("gpt")
+        if self.v_claude.get(): models.append("claude")
+        if self.v_gemini.get(): models.append("gemini")
+        if self.v_deepseek.get(): models.append("deepseek")
         models_str = ",".join(models)  # puede ser ""
 
         series_name = self.series_var.get().strip()
@@ -298,6 +306,8 @@ class TranscriberPanel(ttk.Frame):
         self.cfg["last"]["transcriber_verify_pdf"] = verify_pdf
         self.cfg["last"]["transcriber_asr_engine"] = asr_engine
         self.cfg["last"]["transcriber_purfview_exe"] = purfview_exe
+        romanization_provider = self.romanization_provider_var.get().lower()
+        self.cfg["last"]["transcriber_romanization_provider"] = romanization_provider
         save_config(self.cfg)
 
         run_started_at = time.time()
@@ -327,7 +337,7 @@ class TranscriberPanel(ttk.Frame):
                 argv += ["--models", ""]  # allow none (requiere que tu core lo tolere)
 
             if self.v_do_roman.get():
-                argv += ["--do-roman"]
+                argv += ["--do-roman", "--romanization-provider", romanization_provider]
             if self.v_context_note.get():
                 argv += ["--do-context-note"]
             if self.v_html.get():

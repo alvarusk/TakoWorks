@@ -4,7 +4,7 @@ import os
 
 from ..config import load_config
 
-OPENAI_MODEL = "gpt-6.1-sol"
+OPENAI_MODEL = "gpt-6.2-sol"
 
 
 def create_openai_client():

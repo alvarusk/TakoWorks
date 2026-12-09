@@ -3,10 +3,10 @@ import argparse
 import json
 import time
 import copy
+import socket
 import subprocess
 import tempfile
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Set, Dict, Optional, Tuple
@@ -46,6 +46,7 @@ except Exception:
     requests = None
 
 import pysubs2
+import httpx
 import torch
 from pykakasi import kakasi
 from pypinyin import lazy_pinyin, Style
@@ -75,9 +76,9 @@ ProgressCallback = Optional[Callable[[str, int, int, str], None]]
 # ============================================================
 
 CLAUDE_MODEL   = "claude-opus-5-5"          # Anthropic
-CONTEXT_NOTE_MODEL = "claude-sonnet-5"      # Prompt explicativo / nota contextual
-GEMINI_MODEL   = "gemini-3.8-flash"         # Gemini 3.8 Flash
-CONTEXT_NOTE_GEMINI_MODEL = "gemini-3.6-flash"  # Menos saturado para notas por línea
+CONTEXT_NOTE_MODEL = "claude-sonnet-5-5"
+GEMINI_MODEL = "gemini-4-hydrogen"
+CONTEXT_NOTE_GEMINI_MODEL = "gemini-3.6-flash"
 DEEPSEEK_MODEL = "deepseek-flash"           # DeepSeek V4.1 Flash
 OPENAI_TIMEOUT_S = 180
 OPENAI_MAX_RETRIES = 2
@@ -86,7 +87,6 @@ MODEL_BLOCK_ATTEMPTS = 3
 CONTEXT_NOTE_MAX_TOKENS = 1200
 ROMANIZATION_MAX_TOKENS = 1200
 TRANSLATION_MAX_TOKENS = 2500
-CONTEXT_NOTE_WORKERS = 1
 
 
 def _add_openai_temperature(request_kwargs: Dict[str, object], temperature: float) -> None:
@@ -122,18 +122,20 @@ GEMINI_CHUNK = 10
 
 # Nombres que quieres ver en la GUI / logs / HTML
 DISPLAY_NAMES = {
-    "gpt": "GPT-6.1 Sol",
+    "gpt": "GPT-6.2 Sol",
     "claude": "Claude Opus 5.5",
-    "context_note": "Prompt Explicativo (Claude Sonnet 5)",
-    "gemini": "Gemini 3.8 Flash",
+    "context_note": "Context notes",
+    "gemini": "Gemini 4 Hydrogen",
     "deepseek": "DeepSeek V4.1 Flash",
-    "romanization": "Romanization (DeepSeek V4.1 Flash)",
+    "romanization": "Romanization",
     "final_pass": "Final Pass",
     "verification_gpt": "PDF verification (OpenAI)",
 }
 
 # Alias aceptados en --models (CLI/GUI). Se normalizan a claves internas:
 MODEL_ALIASES = {
+    "gpt-6.2 sol": "gpt",
+    OPENAI_MODEL: "gpt",
     "gpt-6.1 sol": "gpt",
     "gpt-6.1-sol": "gpt",
     "gpt-5.6 terra": "gpt",
@@ -154,6 +156,8 @@ MODEL_ALIASES = {
     "claude": "claude",
     "anthropic": "claude",
 
+    "gemini 4 hydrogen": "gemini",
+    GEMINI_MODEL: "gemini",
     "gemini 3.8 flash": "gemini",
     "gemini-3.8-flash": "gemini",
     "gemini 3.7 flash": "gemini",
@@ -382,10 +386,6 @@ _WARNED_PRICING: Set[str] = set()
 _WARNED_MISSING_USAGE: Set[str] = set()
 _WARNED_JA_TAGGER: bool = False
 _JA_TAGGER_FAILED: bool = False
-_WARNED_CONTEXT_NOTE_MISSING_KEY: bool = False
-_WARNED_CONTEXT_NOTE_CLIENT: bool = False
-
-
 def estimate_cost(model_key: str, prompt_tokens: int, completion_tokens: int) -> float:
     # Reload pricing from the effective config each time so a long-lived GUI
     # process does not keep stale zero-cost values after the user updates config.
@@ -1274,127 +1274,125 @@ def _log_romanization_count_issue(
     end_line: int,
     parse_result: RomanizationParseResult,
     chunk: Optional[List[str]] = None,
+    provider: str = "DeepSeek",
 ) -> None:
     detail = (
-        f"[DeepSeek romanization] Bloque {start_line}-{end_line}: "
-        f"esperadas {parse_result.expected_count}, recibidas {parse_result.raw_count} "
+        f"[{provider} romanization] Block {start_line}-{end_line}: "
+        f"expected {parse_result.expected_count}, received {parse_result.raw_count} "
         f"(parser={parse_result.parser})."
     )
     if parse_result.missing_indices:
         missing_abs = [start_line + idx for idx in parse_result.missing_indices]
-        detail += f" Faltan posiciones/lineas: {missing_abs}."
+        detail += f" Missing lines: {missing_abs}."
     if parse_result.extra_count:
-        detail += f" Sobran {parse_result.extra_count} romanizaciones."
+        detail += f" Extra romanizations: {parse_result.extra_count}."
     if parse_result.error:
         detail += f" Error: {parse_result.error}."
     print(detail)
 
     if parse_result.missing_indices and chunk:
-        print("[DeepSeek romanization] Source lines returned without romanization by the model:")
+        print(f"[{provider} romanization] Source lines returned without romanization by the model:")
         for idx in parse_result.missing_indices:
             absolute_line = start_line + idx
             source_text = chunk[idx].strip() if idx < len(chunk) else ""
-            print(f"  - linea {absolute_line}: {source_text}")
+            print(f"  - line {absolute_line}: {source_text}")
 
 
 def romanize_with_deepseek(
     src_lines: List[str],
     lang: str,
 ) -> Tuple[List[str], ApiUsage, Optional[str]]:
+    return _romanize_with_api(src_lines, lang, "deepseek")
+
+
+def romanize_with_openai(
+    src_lines: List[str], lang: str,
+) -> Tuple[List[str], ApiUsage, Optional[str]]:
+    return _romanize_with_api(src_lines, lang, "gpt")
+
+
+def _romanize_with_api(
+    src_lines: List[str], lang: str, engine: str,
+) -> Tuple[List[str], ApiUsage, Optional[str]]:
+    use_openai = engine == "gpt"
+    provider = "GPT" if use_openai else "DeepSeek"
+    model_name = OPENAI_MODEL if use_openai else DEEPSEEK_MODEL
+    usage = ApiUsage(engine=engine, model_name=model_name)
     if not src_lines:
-        return [], ApiUsage(engine="deepseek", model_name=DEEPSEEK_MODEL), None
+        return [], usage, None
 
-    if not DEEPSEEK_API_KEY:
-        print("[Romanization] DeepSeek is skipped because DEEPSEEK_API_KEY is missing; using local romanization.")
-        return _romanize_locally(src_lines, lang), ApiUsage(engine="deepseek", model_name=DEEPSEEK_MODEL), "missing_key"
-
+    api_key = OPENAI_API_KEY if use_openai else DEEPSEEK_API_KEY
+    if not api_key:
+        print(f"[Romanization] {provider} API key is missing. Using local romanization.")
+        return _romanize_locally(src_lines, lang), usage, "missing_key"
     try:
-        client = get_deepseek_client()
+        client = get_openai_client() if use_openai else get_deepseek_client()
     except Exception as e:
-        print(f"[Romanization] DeepSeek cannot be initialized: {e}. Using local romanization.")
-        return _romanize_locally(src_lines, lang), ApiUsage(engine="deepseek", model_name=DEEPSEEK_MODEL), "client_error"
+        print(f"[Romanization] {provider} cannot be initialized: {e}. Using local romanization.")
+        return _romanize_locally(src_lines, lang), usage, "client_error"
 
     system_prompt = _build_romanization_system_prompt(lang)
     all_outputs: List[str] = []
     total = len(src_lines)
-    usage = ApiUsage(engine="deepseek", model_name=DEEPSEEK_MODEL)
     skipped_reason: Optional[str] = None
 
     for start in range(0, total, CHUNK_SIZE):
         chunk = src_lines[start:start + CHUNK_SIZE]
         base_user_prompt = _build_romanization_user_prompt(chunk, lang)
         end_line = min(start + CHUNK_SIZE, total)
-        print(f"[DeepSeek romanization] Lines {start + 1}-{end_line} of {total}...")
-
-        response = None
-        content = ""
+        print(f"[{provider} romanization] Lines {start + 1}-{end_line} of {total}...")
         parse_result: Optional[RomanizationParseResult] = None
 
         for attempt in range(1, MODEL_BLOCK_ATTEMPTS + 1):
+            parse_result = None
             user_prompt = _build_retry_user_prompt(base_user_prompt, len(chunk), attempt)
             try:
                 request_kwargs: Dict[str, object] = {
-                    "model": DEEPSEEK_MODEL,
-                    "max_tokens": ROMANIZATION_MAX_TOKENS,
-                    "response_format": {"type": "json_object"},
-                    "extra_body": {"thinking": {"type": "disabled"}},
-                    "temperature": 0.0,
+                    "model": model_name,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
                 }
+                if use_openai:
+                    request_kwargs.update(
+                        response_format=_build_romanization_response_format(len(chunk)),
+                        reasoning_effort="low",
+                    )
+                else:
+                    request_kwargs.update(
+                        max_tokens=ROMANIZATION_MAX_TOKENS,
+                        response_format={"type": "json_object"},
+                        extra_body={"thinking": {"type": "disabled"}},
+                        temperature=0.0,
+                    )
 
                 response = client.chat.completions.create(**request_kwargs)
+                resp_usage = getattr(response, "usage", None)
+                if resp_usage:
+                    pt = _safe_int(getattr(resp_usage, "prompt_tokens", 0))
+                    ct = _safe_int(getattr(resp_usage, "completion_tokens", 0))
+                    usage.prompt_tokens += pt
+                    usage.completion_tokens += ct
+                    usage.cost_usd += estimate_cost(engine, pt, ct)
+                else:
+                    _warn_missing_usage(engine)
                 content = (response.choices[0].message.content or "").strip()
                 parse_result = parse_json_romanizations_result(content, fallback_lines=chunk)
                 if parse_result.exact_match:
                     break
 
-                _log_romanization_count_issue(start + 1, end_line, parse_result, chunk)
-                if attempt < MODEL_BLOCK_ATTEMPTS:
-                    wait_s = min(9, 2 * attempt)
-                    print(
-                        f"[DeepSeek romanization] Retrying block {start + 1}-{end_line} in {wait_s} s "
-                        "porque el numero de romanizaciones no coincide..."
-                    )
-                    time.sleep(wait_s)
-                    continue
-                break
+                _log_romanization_count_issue(start + 1, end_line, parse_result, chunk, provider)
             except Exception as e:
-                if attempt < MODEL_BLOCK_ATTEMPTS:
-                    wait_s = min(9, 2 * attempt)
-                    print(
-                        f"[DeepSeek romanization] Transient error in block {start + 1}-{end_line}: {e}. "
-                        f"Retrying in {wait_s} s..."
-                    )
-                    time.sleep(wait_s)
-                    continue
-                print(
-                    f"[DeepSeek romanization] Romanization failed; using local romanization for this block. "
-                    f"Details: {e}"
-                )
+                print(f"[{provider} romanization] Error on lines {start + 1}-{end_line}: {e}")
+            if attempt < MODEL_BLOCK_ATTEMPTS:
+                wait_s = min(9, 2 * attempt)
+                print(f"[{provider} romanization] Retrying in {wait_s} s...")
+                time.sleep(wait_s)
 
-        if response is None:
+        if parse_result is None or not parse_result.exact_match:
             skipped_reason = skipped_reason or "partial_error"
-            all_outputs.extend(_romanize_locally(chunk, lang))
-            continue
-
-        resp_usage = getattr(response, "usage", None)
-        if resp_usage:
-            pt = _safe_int(getattr(resp_usage, "prompt_tokens", 0))
-            ct = _safe_int(getattr(resp_usage, "completion_tokens", 0))
-            usage.prompt_tokens += pt
-            usage.completion_tokens += ct
-            usage.cost_usd += estimate_cost("deepseek", pt, ct)
-        else:
-            _warn_missing_usage("deepseek")
-
-        if parse_result is None:
-            parse_result = parse_json_romanizations_result(content, fallback_lines=chunk)
-        if not parse_result.exact_match:
-            skipped_reason = skipped_reason or "partial_error"
-            _log_romanization_count_issue(start + 1, end_line, parse_result, chunk)
+            print(f"[{provider} romanization] Using local romanization for lines {start + 1}-{end_line}.")
             all_outputs.extend(_romanize_locally(chunk, lang))
             continue
 
@@ -1436,11 +1434,12 @@ def transcribe_ass(
     phase_timings: Optional[Dict[str, float]] = None,
     do_romanization: Optional[bool] = None,
     do_context_note: Optional[bool] = None,
+    romanization_provider: str = app_config.DEFAULT_ROMANIZATION_PROVIDER,
 ) -> pysubs2.SSAFile:
     """
     Carga un .ass, transcribe audio, pule la puntuación con modelos libres
     y opcionalmente añade:
-      - romaji/pinyin via DeepSeek
+      - romaji/pinyin
       - nota contextual con Claude Sonnet
     en líneas adicionales (separadas con \\N).
     Además, imprime progreso por línea para que la GUI
@@ -1524,7 +1523,8 @@ def transcribe_ass(
         context_notes: List[str] = []
         if do_romanization:
             roman_started_at = time.time()
-            romanized_lines, roman_usage, roman_skip = romanize_with_deepseek(refined_lines, lang)
+            romanize = romanize_with_openai if romanization_provider == "gpt" else romanize_with_deepseek
+            romanized_lines, roman_usage, roman_skip = romanize(refined_lines, lang)
             if romanization_usage is not None:
                 merge_api_usage(romanization_usage, roman_usage)
             _record_phase_time(phase_timings, "romanization", time.time() - roman_started_at)
@@ -1573,6 +1573,7 @@ def add_roman_morph_to_subs(
     phase_timings: Optional[Dict[str, float]] = None,
     do_romanization: bool = True,
     do_context_note: bool = True,
+    romanization_provider: str = app_config.DEFAULT_ROMANIZATION_PROVIDER,
 ) -> pysubs2.SSAFile:
     """
     Añade romaji/pinyin + nota contextual a un ASS que YA tiene el guion
@@ -1602,7 +1603,8 @@ def add_roman_morph_to_subs(
     context_notes: List[str] = []
     if do_romanization:
         roman_started_at = time.time()
-        romanized_lines, roman_usage, roman_skip = romanize_with_deepseek(base_texts, lang)
+        romanize = romanize_with_openai if romanization_provider == "gpt" else romanize_with_deepseek
+        romanized_lines, roman_usage, roman_skip = romanize(base_texts, lang)
         if romanization_usage is not None:
             merge_api_usage(romanization_usage, roman_usage)
         _record_phase_time(phase_timings, "romanization", time.time() - roman_started_at)
@@ -1825,13 +1827,20 @@ def analyze_contextual_note_with_claude(
     lang: str,
 ) -> Tuple[str, ApiUsage]:
     prompt = build_contextual_explanation_prompt(lang, lines, index)
+    system_prompt = (
+        "Sigue exactamente el formato solicitado y devuelve solo la nota pedida, "
+        "con exactamente los encabezados solicitados y sin texto extra."
+    )
+    if lang == "ja":
+        system_prompt += (
+            " En Explicación, usa únicamente texto en español, incluso al nombrar"
+            " construcciones gramaticales. Usa kanji, hiragana y katakana"
+            " exclusivamente en la lista de Vocabulario."
+        )
     message = client.messages.create(
         model=CONTEXT_NOTE_MODEL,
         max_tokens=CONTEXT_NOTE_MAX_TOKENS,
-        system=(
-            "Sigue exactamente el formato solicitado y devuelve solo la nota pedida, "
-            "con exactamente los encabezados solicitados y sin texto extra."
-        ),
+        system=system_prompt,
         messages=[
             {
                 "role": "user",
@@ -1852,7 +1861,7 @@ def analyze_contextual_note_with_claude(
         ct = _safe_int(getattr(msg_usage, "output_tokens", 0))
         usage.prompt_tokens += pt
         usage.completion_tokens += ct
-        usage.cost_usd += estimate_cost("context_note", pt, ct)
+        usage.cost_usd += estimate_cost("claude_context_note", pt, ct)
     else:
         _warn_missing_usage("context_note")
     note = parse_contextual_explanation_response(content)
@@ -1871,10 +1880,7 @@ def analyze_contextual_note_with_claude(
         repair_message = client.messages.create(
             model=CONTEXT_NOTE_MODEL,
             max_tokens=CONTEXT_NOTE_MAX_TOKENS,
-            system=(
-                "Sigue exactamente el formato solicitado y devuelve solo la nota pedida, "
-                "con exactamente los encabezados solicitados y sin texto extra."
-            ),
+            system=system_prompt,
             messages=[
                 {
                     "role": "user",
@@ -1894,7 +1900,7 @@ def analyze_contextual_note_with_claude(
             ct = _safe_int(getattr(repair_usage, "output_tokens", 0))
             usage.prompt_tokens += pt
             usage.completion_tokens += ct
-            usage.cost_usd += estimate_cost("context_note", pt, ct)
+            usage.cost_usd += estimate_cost("claude_context_note", pt, ct)
         else:
             _warn_missing_usage("context_note")
 
@@ -1917,11 +1923,15 @@ def analyze_contextual_note_with_claude(
             # Never turn a failed repair into a plausible-looking but empty
             # fallback note. build_contextual_notes logs the failure and keeps
             # the subtitle note empty, so it can be retried explicitly.
-            raise RuntimeError("Claude returned a generic explanation after correction.")
+            raise RuntimeError("Claude returned an invalid context note after correction.")
         note = repaired_note or note
     if lang == "zh":
         note = ensure_chinese_pinyin(note)
     return note, usage
+
+
+def _api_status_code(error: Exception) -> Optional[int]:
+    return getattr(error, "status_code", None) or getattr(error, "code", None)
 
 
 def _gemini_context_note_rejection_reason(
@@ -1937,6 +1947,8 @@ def _gemini_context_note_rejection_reason(
     raw_text = (raw or "").strip()
     if not raw_text:
         return "empty response"
+    if not note:
+        return "missing explanation in JSON response"
 
     explanation = note.split("Vocabulario:", 1)[0].strip()
     if explanation in {"Explicación:", "Explicacion:"}:
@@ -2008,7 +2020,7 @@ def analyze_contextual_note_with_gemini(
                     raise
                 wait_s = (5, 15, 30)[attempt - 1]
                 print(
-                    f"[Context note] Gemini no disponible (intento {attempt}/3). "
+                    f"[Context note] Gemini unavailable (attempt {attempt}/3). "
                     f"Retrying in {wait_s} s..."
                 )
                 time.sleep(wait_s)
@@ -2022,6 +2034,7 @@ def analyze_contextual_note_with_gemini(
             return "".join(
                 getattr(part, "text", "")
                 for part in getattr(candidates[0].content, "parts", [])
+                if getattr(part, "text", None) and not getattr(part, "thought", False)
             ).strip()
         return ""
 
@@ -2029,7 +2042,10 @@ def analyze_contextual_note_with_gemini(
         metadata = getattr(response, "usage_metadata", None)
         if metadata is not None:
             pt = _safe_int(getattr(metadata, "prompt_token_count", 0))
-            ct = _safe_int(getattr(metadata, "candidates_token_count", 0))
+            ct = (
+                _safe_int(getattr(metadata, "candidates_token_count", 0))
+                + _safe_int(getattr(metadata, "thoughts_token_count", 0))
+            )
             usage.prompt_tokens += pt
             usage.completion_tokens += ct
             usage.cost_usd += estimate_cost("context_note", pt, ct)
@@ -2073,7 +2089,6 @@ def analyze_contextual_note_with_gemini(
 
     note = json_note(raw)
 
-    explanation_part = note.split("Vocabulario:", 1)[0]
     rejection_reason = _gemini_context_note_rejection_reason(response, raw, note, lang)
     if rejection_reason:
         response = request(
@@ -2087,7 +2102,6 @@ def analyze_contextual_note_with_gemini(
         add_usage(response)
         raw = response_text(response)
         note = json_note(raw)
-        explanation_part = note.split("Vocabulario:", 1)[0]
         rejection_reason = _gemini_context_note_rejection_reason(
             response, raw, note, lang
         )
@@ -2147,51 +2161,62 @@ def build_contextual_notes(
     lang: str,
     usage_accumulator: Optional[ApiUsage] = None,
 ) -> List[str]:
-    global _WARNED_CONTEXT_NOTE_MISSING_KEY, _WARNED_CONTEXT_NOTE_CLIENT
-
     cleaned_lines = [(line or "").strip() for line in lines]
-    if not cleaned_lines:
-        return []
-
+    notes: List[str] = [""] * len(cleaned_lines)
     if lang not in {"ja", "zh"}:
-        return [""] * len(cleaned_lines)
+        return notes
+    indices = [idx for idx, line in enumerate(cleaned_lines) if line]
+    if not indices:
+        return notes
 
-    if not GEMINI_API_KEY:
-        if not _WARNED_CONTEXT_NOTE_MISSING_KEY:
-            print("[Context note] Skipping because GEMINI_API_KEY is missing.")
-            _WARNED_CONTEXT_NOTE_MISSING_KEY = True
-        return [""] * len(cleaned_lines)
-
-    try:
-        client = google_genai.Client(api_key=GEMINI_API_KEY)
-    except Exception as e:
-        if not _WARNED_CONTEXT_NOTE_CLIENT:
+    gemini_client = None
+    if GEMINI_API_KEY and google_genai is not None:
+        try:
+            gemini_client = google_genai.Client(api_key=GEMINI_API_KEY)
+        except Exception as e:
             print(f"[Context note] Gemini cannot be initialized: {e}")
-            _WARNED_CONTEXT_NOTE_CLIENT = True
-        return [""] * len(cleaned_lines)
+    else:
+        print("[Context note] Gemini requires an API key and the Google GenAI SDK.")
 
+    claude_client = None
     total = len(cleaned_lines)
     lang_label = "JA" if lang == "ja" else "ZH"
-    notes: List[str] = [""] * total
-
-    def analyze(idx: int) -> Tuple[int, str, ApiUsage]:
+    for idx in indices:
         print(f"[Context note {lang_label}] Line {idx + 1}/{total}...")
-        note, note_usage = analyze_contextual_note_with_gemini(client, cleaned_lines, idx, lang)
-        return idx, note, note_usage
+        try:
+            if gemini_client is not None:
+                try:
+                    notes[idx], note_usage = analyze_contextual_note_with_gemini(
+                        gemini_client, cleaned_lines, idx, lang
+                    )
+                except Exception as e:
+                    provider_unavailable = _api_status_code(e) in {401, 402, 403, 404, 429, 500, 502, 503, 504}
+                    connection_failed = isinstance(e, (httpx.TransportError, ConnectionError, TimeoutError, socket.gaierror))
+                    if not (provider_unavailable or connection_failed):
+                        raise
+                    print(f"[Context note] Gemini unavailable for this run: {e}")
+                    gemini_client = None
+            if gemini_client is None:
+                if claude_client is None:
+                    try:
+                        claude_client = get_claude_client()
+                    except Exception as e:
+                        print(f"[Context note] Claude cannot be initialized: {e}")
+                        break
+                    print(f"[Context note] Using {CONTEXT_NOTE_MODEL} for remaining lines.")
+                notes[idx], note_usage = analyze_contextual_note_with_claude(
+                    claude_client, cleaned_lines, idx, lang
+                )
+            if usage_accumulator is not None:
+                if usage_accumulator.model_name and usage_accumulator.model_name != note_usage.model_name:
+                    usage_accumulator.model_name = f"{CONTEXT_NOTE_GEMINI_MODEL}, {CONTEXT_NOTE_MODEL}"
+                merge_api_usage(usage_accumulator, note_usage)
+        except Exception as e:
+            print(f"[Context note {lang_label}] Error on line {idx + 1}: {e}")
+            if claude_client is not None and _api_status_code(e) in {400, 401, 402, 403, 404}:
+                break
 
-    indices = [idx for idx, line in enumerate(cleaned_lines) if line]
-    with ThreadPoolExecutor(max_workers=CONTEXT_NOTE_WORKERS) as executor:
-        futures = {executor.submit(analyze, idx): idx for idx in indices}
-        for future in as_completed(futures):
-            idx = futures[future]
-            try:
-                result_idx, note, note_usage = future.result()
-                notes[result_idx] = note
-                if usage_accumulator is not None:
-                    merge_api_usage(usage_accumulator, note_usage)
-            except Exception as e:
-                print(f"[Context note {lang_label}] Error on line {idx + 1}: {e}")
-
+    print(f"[Context note] Generated {sum(bool(note) for note in notes)}/{len(indices)} notes.")
     return notes
 
 
@@ -2635,10 +2660,7 @@ def translate_with_gemini(
     debug_dir: Optional[str] = None,
     terminology_instructions: str = "",
 ) -> Tuple[List[str], ApiUsage, Optional[str]]:
-    """
-    Usa Gemini 3.8 Flash, con bloques de diez lineas y max_output_tokens
-    limitado para ir algo más rápido/estable.
-    """
+    """Translate in ten-line blocks with Gemini."""
     try:
         gemini_sdk, model, system_prompt = get_gemini_model(lang, series_name, source_type, terminology_instructions)
     except Exception as e:
@@ -2648,6 +2670,7 @@ def translate_with_gemini(
     total = len(src_lines)
     usage = ApiUsage(engine="gemini", model_name=GEMINI_MODEL)
     skipped_reason: Optional[str] = None
+    has_successful_block = False
 
     for start in range(0, total, GEMINI_CHUNK):
         chunk = src_lines[start:start + GEMINI_CHUNK]
@@ -2672,6 +2695,7 @@ def translate_with_gemini(
                         config=google_genai_types.GenerateContentConfig(
                             system_instruction=system_prompt,
                             max_output_tokens=4096,
+                            response_mime_type="application/json",
                             thinking_config=google_genai_types.ThinkingConfig(thinking_level="low"),
                         ),
                     )
@@ -2691,6 +2715,11 @@ def translate_with_gemini(
                     "api_error", chunk, "",
                     extra={"model_name": GEMINI_MODEL, "exception_type": type(e).__name__, "error": str(e)},
                 )
+                if _api_status_code(e) == 402:
+                    print("[Gemini] Translation stopped because of a billing error (HTTP 402). "
+                          "Check the project's prepaid balance in Google AI Studio.")
+                    reason = "partial_billing_error" if has_successful_block else "billing_error"
+                    return all_translations + src_lines[start:], usage, reason
                 if attempt < MODEL_BLOCK_ATTEMPTS:
                     wait_s = min(9, 2 * attempt)
                     print(
@@ -2791,6 +2820,7 @@ def translate_with_gemini(
 
             parse_result = parse_json_translations_result(raw, chunk)
             if parse_result.exact_match and not parse_result.used_fallback and not parse_result.error:
+                has_successful_block = True
                 break
 
             _log_translation_count_issue("gemini", start + 1, end_line, parse_result, chunk)
@@ -2840,7 +2870,11 @@ def translate_with_gemini(
                     "safety_ratings": getattr(cand, "safety_ratings", None) if cand else None,
                 },
             )
-        all_translations.extend(parse_result.translations)
+        # A decoded ASS line break needs one backslash, even if the model escaped it twice.
+        all_translations.extend(
+            re.sub(r"\\{2,}(?=N)", lambda _: "\\", translation)
+            for translation in parse_result.translations
+        )
 
     return all_translations, usage, skipped_reason
 
@@ -3003,7 +3037,7 @@ def process_all_models_with_subs(
     translation_diagnostics: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, List[str]], Dict[str, ApiUsage], Dict[str, float]]:
     def _should_write_output(reason: Optional[str]) -> bool:
-        return reason not in {"missing_key", "client_error", "auth_error"}
+        return reason not in {"missing_key", "client_error", "auth_error", "billing_error"}
 
     # Normalizar por si nos llegan nombres “bonitos”
     norm: Set[str] = set()
@@ -3083,11 +3117,11 @@ def process_all_models_with_subs(
         )
         elapsed = time.time() - start
         model_timings["gemini"] = elapsed
-        translations_by_model["gemini"] = gemini_trans
         usage_by_model["gemini"] = gemini_usage
         if gemini_skip:
             skipped["gemini"] = gemini_skip
         if _should_write_output(gemini_skip):
+            translations_by_model["gemini"] = gemini_trans
             gemini_out = os.path.join(out_dir, f"{base_name}_gemini.ass")
             apply_translations_and_save_subs(subs, gemini_trans, gemini_out)
         else:
@@ -3168,10 +3202,10 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
         "--models",
         help=(
             "Comma-separated list of models to run. "
-            "Options: GPT-6.1 Sol, Claude Opus 5.5, Gemini 3.8 Flash, DeepSeek V4.1 Flash (or gpt, claude, gemini, deepseek). "
+            "Options: GPT-6.2 Sol, Claude Opus 5.5, Gemini 4 Hydrogen, DeepSeek V4.1 Flash (or gpt, claude, gemini, deepseek). "
             "Default: gpt,claude,gemini,deepseek"
         ),
-        default="GPT-6.1 Sol,Claude Opus 5.5,Gemini 3.8 Flash,DeepSeek V4.1 Flash",
+        default="gpt,claude,gemini,deepseek",
     )
     parser.add_argument(
         "--pad-ms",
@@ -3199,7 +3233,13 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
     parser.add_argument(
         "--do-roman",
         action="store_true",
-        help="Add romaji/pinyin via DeepSeek to the ASS.",
+        help="Add romaji/pinyin to the ASS.",
+    )
+    parser.add_argument(
+        "--romanization-provider",
+        choices=["deepseek", "gpt"],
+        default=app_config.DEFAULT_ROMANIZATION_PROVIDER,
+        help="Model provider for romaji/pinyin (default: %(default)s).",
     )
     parser.add_argument(
         "--do-context-note",
@@ -3209,7 +3249,7 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
     parser.add_argument(
         "--do-roman-morph",
         action="store_true",
-        help="Add romaji/pinyin via DeepSeek and a context note with Claude Sonnet to the ASS.",
+        help="Add romaji/pinyin and a contextual note to the ASS.",
     )
     parser.add_argument(
         "--instructions-md",
@@ -3227,7 +3267,7 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
         help=(
             "Skip audio transcription. The .ass is assumed to already contain the "
             "Japanese or Chinese transcription in the first line of each subtitle. "
-            "You can still add romaji/pinyin via DeepSeek and a context note (--do-roman-morph) "
+            "You can still add romaji/pinyin and a context note (--do-roman-morph) "
             "and perform translations."
         ),
     )
@@ -3273,8 +3313,8 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
     else:
         source_type = ask_source_type()
 
-    romanization_usage = ApiUsage(engine="deepseek", model_name=DEEPSEEK_MODEL)
-    context_note_usage = ApiUsage(engine="context_note", model_name=CONTEXT_NOTE_MODEL)
+    romanization_usage = ApiUsage(engine="romanization", model_name="")
+    context_note_usage = ApiUsage(engine="context_note", model_name="")
     verification_usage: Dict[str, ApiUsage] = {}
 
     # The new initial workflow runs before any annotations or translations.
@@ -3319,6 +3359,7 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
                 subs, lang, romanization_usage=romanization_usage,
                 context_note_usage=context_note_usage, phase_timings=phase_timings,
                 do_romanization=do_romanization, do_context_note=do_context_note,
+                romanization_provider=args.romanization_provider,
             )
         asr_suffix = "_ja_asr" if lang == "ja" else "_zh_asr"
         asr_out = os.path.join(out_dir, f"{base_name}{asr_suffix}.ass")
@@ -3340,6 +3381,7 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
                 phase_timings=phase_timings,
                 do_romanization=do_romanization,
                 do_context_note=do_context_note,
+                romanization_provider=args.romanization_provider,
             )
         else:
             print("[+] No annotations selected: the script will be used as-is for translation.")
@@ -3360,6 +3402,7 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
             do_roman_morph=args.do_roman_morph,
             do_romanization=do_romanization,
             do_context_note=do_context_note,
+            romanization_provider=args.romanization_provider,
             romanization_usage=romanization_usage,
             context_note_usage=context_note_usage,
             phase_timings=phase_timings,
@@ -3409,29 +3452,17 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
         model_timings["final_pass"] = final_usage["elapsed_seconds"]
 
     if romanization_usage.total_tokens > 0:
-        usage_by_model["romanization"] = merge_api_usage(
-            usage_by_model.get(
-                "romanization",
-                ApiUsage(engine="romanization", model_name=DEEPSEEK_MODEL),
-            ),
-            romanization_usage,
-        )
+        usage_by_model["romanization"] = romanization_usage
         print(
-            f"[Costs] DeepSeek V4 Flash romanization: prompt={romanization_usage.prompt_tokens} "
+            f"[Costs] Romanization ({romanization_usage.model_name}): prompt={romanization_usage.prompt_tokens} "
             f"completion={romanization_usage.completion_tokens} "
             f"total={romanization_usage.total_tokens} cost_usd=${romanization_usage.cost_usd:.4f}"
         )
 
     if context_note_usage.total_tokens > 0:
-        usage_by_model["context_note"] = merge_api_usage(
-            usage_by_model.get(
-                "context_note",
-                ApiUsage(engine="context_note", model_name=CONTEXT_NOTE_MODEL),
-            ),
-            context_note_usage,
-        )
+        usage_by_model["context_note"] = context_note_usage
         print(
-            f"[Costs] Claude Sonnet 4.6 explanatory prompt: prompt={context_note_usage.prompt_tokens} "
+            f"[Costs] Context notes ({context_note_usage.model_name}): prompt={context_note_usage.prompt_tokens} "
             f"completion={context_note_usage.completion_tokens} "
             f"total={context_note_usage.total_tokens} cost_usd=${context_note_usage.cost_usd:.4f}"
         )

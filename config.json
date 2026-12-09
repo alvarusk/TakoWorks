@@ -38,8 +38,8 @@
       "output": 0.00375
     },
     "gemini": {
-      "input": 0.00075,
-      "output": 0.00375
+      "input": 0.0015,
+      "output": 0.0075
     },
     "deepseek": {
       "input": 0.00014,

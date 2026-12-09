@@ -8,7 +8,8 @@ DEFAULT_PRICE_PER_1K = {
     "gpt": {"input": 0.002, "output": 0.01},
     "claude": {"input": 0.004, "output": 0.02},
     "context_note": {"input": 0.00075, "output": 0.00375},
-    "gemini": {"input": 0.00075, "output": 0.00375},
+    "claude_context_note": {"input": 0.002, "output": 0.01},
+    "gemini": {"input": 0.0015, "output": 0.0075},
     "deepseek": {"input": 0.00014, "output": 0.00028},
 }
 

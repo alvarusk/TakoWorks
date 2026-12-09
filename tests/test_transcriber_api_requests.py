@@ -1,4 +1,5 @@
 import json
+import socket
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -52,10 +53,31 @@ def test_gemini_ten_line_blocks_and_thinking_usage(monkeypatch):
     assert output == ["translated"] * 21
     assert error is None
     assert len(calls) == 3
-    assert all(call["model"] == "gemini-3.8-flash" for call in calls)
+    assert all(call["model"] == "gemini-4-hydrogen" for call in calls)
+    assert calls[0]["config"].response_mime_type == "application/json"
     assert calls[0]["config"].thinking_config.thinking_level == "low"
     assert usage.prompt_tokens == 30
     assert usage.completion_tokens == 24
+
+
+def test_gemini_preserves_ass_line_breaks_when_json_is_overescaped(monkeypatch):
+    fake_gemini(monkeypatch, [gemini_response(json.dumps({"translations": [r"First\\NSecond"]}))])
+
+    output, _, error = core.translate_with_gemini([r"source\Nsource"], "ja", "Series", "None")
+
+    assert output == [r"First\NSecond"]
+    assert error is None
+
+
+def test_context_notes_use_gemini_36_flash(monkeypatch):
+    explanation = "Es un agradecimiento informal."
+    calls = fake_gemini(monkeypatch, [gemini_response(json.dumps({"explanation": explanation}))])
+    _, client, _ = core.get_gemini_model()
+
+    note, usage = core.analyze_contextual_note_with_gemini(client, ["ありがとう"], 0, "ja")
+
+    assert note == f"Explicación: {explanation}"
+    assert calls[0]["model"] == usage.model_name == "gemini-3.6-flash"
 
 
 @pytest.mark.parametrize("kind", ["prompt_block", "recitation", "truncated", "api_error", "mismatch", "refusal"])
@@ -100,6 +122,65 @@ def test_gemini_does_not_reuse_partial_response_after_api_errors(monkeypatch):
     assert error == "partial_error"
 
 
+class BillingError(RuntimeError):
+    code = 402
+
+
+@pytest.mark.parametrize("successful_blocks", [0, 1])
+def test_gemini_billing_error_stops_remaining_requests(monkeypatch, tmp_path, successful_blocks):
+    calls = fake_gemini(monkeypatch, [
+        *[gemini_response(json.dumps({"translations": ["translated"] * 10}))] * successful_blocks,
+        BillingError("Your prepayment credits are depleted."),
+    ])
+    subs = core.pysubs2.SSAFile()
+    for _ in range(25):
+        subs.append(core.pysubs2.SSAEvent(text="source"))
+    diagnostics = {}
+
+    translations, _, _ = core.process_all_models_with_subs(
+        subs, "ja", "Series", "None", "episode", {"gemini"}, str(tmp_path),
+        translation_diagnostics=diagnostics,
+    )
+
+    assert len(calls) == successful_blocks + 1
+    assert (tmp_path / "episode_gemini.ass").exists() == bool(successful_blocks)
+    if successful_blocks:
+        assert translations["gemini"] == ["translated"] * 10 + ["source"] * 15
+        assert diagnostics["gemini"] == "partial_billing_error"
+    else:
+        assert translations == {}
+        assert diagnostics["gemini"] == "billing_error"
+
+
+@pytest.mark.parametrize("error", [
+    BillingError("Your prepayment credits are depleted."),
+    socket.gaierror("DNS lookup failed."),
+])
+def test_context_notes_switch_to_claude_when_gemini_is_unavailable(monkeypatch, error):
+    gemini_calls = []
+    claude_calls = []
+    monkeypatch.setattr(core, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(core, "google_genai", NS(Client=lambda **kwargs: object()))
+    monkeypatch.setattr(core, "get_claude_client", lambda: object())
+
+    def gemini(client, lines, index, lang):
+        gemini_calls.append(index)
+        raise error
+
+    def claude(client, lines, index, lang):
+        claude_calls.append(index)
+        return "note", core.ApiUsage("context_note", core.CONTEXT_NOTE_MODEL, 1, 1)
+
+    monkeypatch.setattr(core, "analyze_contextual_note_with_gemini", gemini)
+    monkeypatch.setattr(core, "analyze_contextual_note_with_claude", claude)
+    usage = core.ApiUsage("context_note", "")
+    assert core.build_contextual_notes(["first", "", "third"], "ja", usage) == ["note", "", "note"]
+    assert gemini_calls == [0]
+    assert claude_calls == [0, 2]
+    assert usage.total_tokens == 4
+    assert usage.model_name == core.CONTEXT_NOTE_MODEL
+
+
 def test_claude_cache_request_and_retry_costs(monkeypatch, capsys):
     calls = []
     results = iter([
@@ -141,11 +222,14 @@ def test_gpt_request_omits_unsupported_temperature(monkeypatch):
     output, _, error = core.translate_with_openai(["source"], "ja", "Series", "None")
     assert output == ["translated"]
     assert error is None
-    assert calls[0]["model"] == "gpt-6.1-sol"
+    assert calls[0]["model"] == "gpt-6.2-sol"
     assert "temperature" not in calls[0]
 
 
 def test_new_and_legacy_model_names_remain_accepted():
+    assert core.normalize_models_arg("GPT-6.2 Sol,Claude Opus 5.5,Gemini 4 Hydrogen,DeepSeek V4.1 Flash") == {
+        "gpt", "claude", "gemini", "deepseek",
+    }
     assert core.normalize_models_arg("GPT-6.1 Sol,Claude Opus 5.5,Gemini 3.8 Flash,DeepSeek V4.1 Flash") == {
         "gpt", "claude", "gemini", "deepseek",
     }

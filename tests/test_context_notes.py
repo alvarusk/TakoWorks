@@ -69,7 +69,8 @@ def test_prompt_includes_target_and_neighbors():
 def test_prompt_forces_spanish_only_output():
     prompt = build_contextual_explanation_prompt("ja", ["A"], 0)
     assert "Escribe siempre en español de España" in prompt
-    assert "No escribas ninguna parte de la explicación en japonés" in prompt
+    assert "Escribe la sección Explicación íntegramente en español" in prompt
+    assert "Reserva las grafías y lecturas japonesas para la sección Vocabulario" in prompt
     assert "anade SIEMPRE su lectura completa en hiragana" not in prompt
     assert "No uses romaji" not in prompt
 
@@ -106,7 +107,8 @@ def test_repair_prompt_explicitly_rewrites_to_spanish():
     prompt = build_contextual_explanation_repair_prompt("ja", ["A"], 0, "日本語の説明")
     assert "Genera de nuevo una nota contextual en español de España." in prompt
     assert "RESPUESTA ANTERIOR (IGNORAR)" in prompt
-    assert "no incluir japonés" in prompt
+    assert "escribir la sección Explicación íntegramente en español" in prompt
+    assert "reservar las grafías y lecturas japonesas para Vocabulario" in prompt
     assert "RESPUESTA ANTERIOR (IGNORAR)" in prompt
 
 
