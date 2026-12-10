@@ -1,4 +1,4 @@
-# TakoWorks (v1.122.0)
+# TakoWorks (v1.123.0)
 
 Toolkit for transcribing, romanizing, translating, and reviewing ASS subtitle files for Japanese and Chinese. Generates per-model ASS files, summary HTML, and optionally logs costs to Supabase.
 
@@ -35,6 +35,9 @@ Toolkit for transcribing, romanizing, translating, and reviewing ASS subtitle fi
 - MS Store: use a semver version without suffixes; when packaging MSIX, align the manifest version, e.g. `1.7.1.0`, with `__version__`
 
 ## Quick Start
+
+- **Typesetter:** select a timed ASS, the matching video, and Japanese or Chinese. Choose any of the five steps to capture midpoint PNGs, read or translate signs with GPT, estimate their colors, or place the typeset text above them. The separate `*_typeset.ass` and the `*_typesetter` folder containing screenshots and `review.json` are saved next to the source ASS. Localization watermarks are excluded from text recognition and color sampling. Enable **Screenshots** on the first run with a video to make its frames available to later runs. Position uses the ASS script resolution.
+
 - Transcribe + translate:
 ```bash
 python -m takoworks.modules.transcriber.core input.ass input.mp4 --lang ja|zh \

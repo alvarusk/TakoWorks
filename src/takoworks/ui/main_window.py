@@ -9,6 +9,7 @@ from ..modules.settings.panel import SettingsPanel
 from ..modules.transcriber.panel import TranscriberPanel
 from ..modules.translator.panel import TranslatorPanel
 from ..modules.scanner.panel import ScannerPanel
+from ..modules.typesetter.panel import TypesetterPanel
 
 class MainWindow(ttk.Frame):
     def __init__(self, parent, cfg: dict, launch_opts: dict | None = None):
@@ -44,6 +45,7 @@ class MainWindow(ttk.Frame):
             text="Translator",
         )
         self.notebook.add(ScannerPanel(self.notebook, self.runner, self.cfg), text="Scanner")
+        self.notebook.add(TypesetterPanel(self.notebook, self.runner, self.cfg, self.launch_opts), text="Typesetter")
         self.notebook.add(SettingsPanel(self.notebook, self.runner, self.cfg), text="Settings")
         self._select_initial_tab()
 
@@ -57,6 +59,7 @@ class MainWindow(ttk.Frame):
             "transcriber": "Transcriber",
             "translator": "Translator",
             "scanner": "Scanner",
+            "typesetter": "Typesetter",
             "settings": "Settings",
         }
         wanted = mapping.get(target)

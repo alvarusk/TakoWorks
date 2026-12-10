@@ -52,7 +52,7 @@
     "word_in": "C:/Users/ajime/OneDrive/Documentos/PENDING/140 - Immortal King S5/0 - Ref/XW5#06_台词本_净版_250418.docx",
     "pdf_in": "C:/Users/ajime/OneDrive/Documentos/PENDING/141 - MF Ghost S3/0 - Ref/ep11/#35_MF_GHOST_Final script_v3.pdf",
     "out_dir": "C:/Users/ajime/OneDrive/Documentos/PENDING/163 - Space Mercenary/3 - Scripts esES/ep05",
-    "splitter_pos": 584,
+    "splitter_pos": 659,
     "scanner_batch": false,
     "yomitoku_exe": "C:\\TakoWorks\\bin\\yomitoku\\yomitoku.exe",
     "cut_upper_ratio": 0.0,
@@ -74,7 +74,13 @@
     "warpgate_video": "C:/Users/ajime/OneDrive/Documentos/PENDING/140 - The Daily Life of the Immortal King S5/1 - Vídeos/CR_DailyLifeOfImmo_S5E11.0_TDISIM0062_364577_video_cmn-cn_J5837146.mp4",
     "warpgate_ass_a": "C:/Users/ajime/OneDrive/Documentos/PENDING/140 - The Daily Life of the Immortal King S5/3 - Scripts esES/s5e11/DailyLifeOfImmo_S5E11_TDISIM0062_364577_subtitle_timed.ass",
     "warpgate_ass_b": "C:/Users/ajime/OneDrive/Documentos/PENDING/140 - The Daily Life of the Immortal King S5/3 - Scripts esES/s5e11/DailyLifeOfImmo_S5E11.0_TDISIM0062_364577_subtitle_edited_zh-cn_v2.ass",
-    "series": "Reborn as a Space Mercenary: I Woke Up Piloting the Strongest Starship!"
+    "series": "Reborn as a Space Mercenary: I Woke Up Piloting the Strongest Starship!",
+    "typesetter_ass": "C:/Users/ajime/Downloads/HuoWang_S1E2_HUWSIM0002_391113_subtitle_trad_es-es_CARTELES.ass",
+    "typesetter_video": "C:/Users/ajime/OneDrive/Documentos/PENDING/172 - Huo Wang/1 - Vídeos/CR_HuoWang_S1E2_HUWSIM0002_391113_video_cmn-cn_J13120029.mp4",
+    "typesetter_output": "C:/Users/ajime/Downloads/",
+    "typesetter_glossary": "",
+    "typesetter_language": "Chinese",
+    "typesetter_gap": 8
   },
   "series_history": [
     "Reborn as a Space Mercenary: I Woke Up Piloting the Strongest Starship!"
