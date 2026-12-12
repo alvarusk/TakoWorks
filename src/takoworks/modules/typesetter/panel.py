@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from ...config import save_config
 from ...shared.series_instructions import read_series_instructions
-from .core import LANGUAGES, STEPS, run_typesetter, save_review_region
+from .core import LANGUAGES, STEPS, load_review, run_typesetter, save_review_region
 
 
 class TypesetterPanel(ttk.Frame):
@@ -53,7 +53,7 @@ class TypesetterPanel(ttk.Frame):
         results.columnconfigure(0, weight=1)
         results.rowconfigure(0, weight=1)
         columns = ("Line", "Midpoint (s)", "Original", "Translation", "Color / position", "Status")
-        self.table = ttk.Treeview(results, columns=columns, show="headings", selectmode="browse", height=7)
+        self.table = ttk.Treeview(results, columns=columns, show="headings", selectmode="extended", height=7)
         for column, width in zip(columns, (48, 85, 145, 180, 145, 178)):
             self.table.heading(column, text=column)
             self.table.column(column, width=width, stretch=column not in columns[:2])
@@ -62,8 +62,15 @@ class TypesetterPanel(ttk.Frame):
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.table.configure(yscrollcommand=scrollbar.set)
         self.table.bind("<Double-1>", self._preview)
-        ttk.Button(self, text="Preview selected screenshot", command=self._preview).grid(
-            row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.table.bind("<<TreeviewSelect>>", self._update_selection)
+        actions = ttk.Frame(self)
+        actions.grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.load_button = ttk.Button(actions, text="Load review", command=self._load_review)
+        self.load_button.pack(side="left")
+        ttk.Button(actions, text="Preview selected screenshot", command=self._preview).pack(side="left", padx=6)
+        self.reprocess_button = ttk.Button(actions, text="Reprocess selected", command=self._reprocess,
+                                           state="disabled")
+        self.reprocess_button.pack(side="left", padx=6)
 
     def _file_row(self, row, label, variable, filetypes):
         def browse():
@@ -75,7 +82,27 @@ class TypesetterPanel(ttk.Frame):
         ttk.Entry(self, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=6)
         ttk.Button(self, text="Browse…", command=browse).grid(row=row, column=2)
 
-    def _run(self):
+    def _update_selection(self, _event=None):
+        state = "normal" if self.table.selection() and not self.runner.is_busy() else "disabled"
+        self.reprocess_button.configure(state=state)
+
+    def _reprocess(self):
+        selection = [self.rows[int(index)] for index in self.table.selection()]
+        if selection:
+            self._run(selection=selection)
+
+    def _load_review(self):
+        if self.runner.is_busy():
+            return
+        try:
+            rows = load_review(self.ass.get().strip())
+        except (OSError, ValueError, KeyError) as exc:
+            messagebox.showerror("Typesetter", str(exc), parent=self)
+            return
+        self._show_rows(rows)
+        self._update_selection()
+
+    def _run(self, *, selection=None):
         if self.runner.is_busy():
             messagebox.showwarning("Typesetter", "A task is already running.", parent=self)
             return
@@ -88,7 +115,7 @@ class TypesetterPanel(ttk.Frame):
                 raise ValueError("Select an existing ASS file.")
             if not steps or gap < 0:
                 raise ValueError("Select at least one step and enter a non-negative gap.")
-            if "Screenshots" in steps and not Path(video).is_file():
+            if "Screenshots" in steps and (selection is None or video) and not Path(video).is_file():
                 raise ValueError("Select a video to extract screenshots.")
         except ValueError as exc:
             messagebox.showerror("Typesetter", str(exc), parent=self)
@@ -105,23 +132,29 @@ class TypesetterPanel(ttk.Frame):
         def job(cancel_event, log):
             rows, destination = run_typesetter(
                 ass, video, language, steps, glossary=read_series_instructions(glossary),
-                gap=gap, ffmpeg=ffmpeg, cancel_event=cancel_event, log=log,
+                gap=gap, ffmpeg=ffmpeg, cancel_event=cancel_event, log=log, selection=selection,
             )
-            result.extend(rows)
+            result.append(rows)
             if destination:
                 log(f"[Typesetter] Output ASS: {destination}")
 
         def done(ok, error):
             self.run_button.configure(state="normal")
+            self.load_button.configure(state="normal")
             self.cancel_button.configure(state="disabled")
-            if ok:
-                self._show_rows(result)
+            if ok and result:
+                self._show_rows(result[0])
+            self._update_selection()
 
         self.run_button.configure(state="disabled")
+        self.load_button.configure(state="disabled")
+        self.reprocess_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.runner.start("Typesetter", job, on_done=done)
 
     def _show_rows(self, rows):
+        selected = {(self.rows[int(index)]["line"], self.rows[int(index)].get("insert", 0))
+                    for index in self.table.selection()}
         self.rows = rows
         self.table.delete(*self.table.get_children())
         for index, row in enumerate(rows):
@@ -130,19 +163,24 @@ class TypesetterPanel(ttk.Frame):
                       for key in ("fill", "outline") if row.get(key)]
             if row.get("position"):
                 colors.append(str(tuple(row["position"])))
+            line = f"{row['line']}.{row['insert'] + 1}" if row.get("insert") else row["line"]
             self.table.insert("", "end", iid=str(index), values=(
-                row["line"], f"{midpoint / 1000:.3f}" if midpoint is not None else "",
+                line, f"{midpoint / 1000:.3f}" if midpoint is not None else "",
                 row.get("original") or "", row.get("translation") or "",
                 " ".join(colors), " / ".join(row["issues"]) or "OK",
             ))
+            if (row["line"], row.get("insert", 0)) in selected:
+                self.table.selection_add(str(index))
 
-    def _preview(self, _event=None):
+    def _preview(self, event=None):
         from PIL import Image, ImageTk
 
-        selection = self.table.selection()
-        if not selection:
+        item = self.table.identify_row(event.y) if event else self.table.focus()
+        if not item or (event is None and item not in self.table.selection()):
+            item = next(iter(self.table.selection()), "") if event is None else ""
+        if not item:
             return
-        row = self.rows[int(selection[0])]
+        row = self.rows[int(item)]
         screenshot = row.get("screenshot")
         if not screenshot:
             return
@@ -162,7 +200,10 @@ class TypesetterPanel(ttk.Frame):
         canvas.image = picture
         canvas.pack()
         rectangle = canvas.create_rectangle(0, 0, 0, 0, outline="#ffcc33", width=2)
-        if row.get("box"):
+        if row.get("manual_region"):
+            canvas.coords(rectangle, *(round(value * scale / 1000) for value, scale in
+                                       zip(row["manual_region"], (image.width, image.height) * 2)))
+        elif row.get("box"):
             canvas.coords(rectangle, *(round(value * scale) for value, scale in
                                        zip(row["box"], (image.width / width, image.height / height) * 2)))
         start = None
@@ -176,7 +217,7 @@ class TypesetterPanel(ttk.Frame):
             if start is not None:
                 canvas.coords(rectangle, *start, event.x, event.y)
 
-        def save():
+        def save(reprocess=False):
             if self.runner.is_busy():
                 messagebox.showwarning("Typesetter", "Wait for the running task to finish.", parent=preview)
                 return
@@ -193,15 +234,20 @@ class TypesetterPanel(ttk.Frame):
             except (OSError, ValueError, KeyError) as exc:
                 messagebox.showerror("Typesetter", str(exc), parent=preview)
                 return
-            row["box"] = tuple(round(value * scale / 1000)
-                               for value, scale in zip(region, (width, height) * 2))
+            row["manual_region"] = region
             preview.destroy()
-            messagebox.showinfo("Typesetter", "Region saved. Run the desired steps to apply it.", parent=self)
+            if reprocess:
+                self._run(selection=[row])
+            else:
+                messagebox.showinfo("Typesetter", "Region saved. Use Reprocess selected to apply it.", parent=self)
 
         if row.get("cache_key"):
             canvas.bind("<Button-1>", begin)
             canvas.bind("<B1-Motion>", resize)
             canvas.bind("<ButtonRelease-1>", resize)
-            ttk.Button(preview, text="Save sign region", command=save).pack(pady=5)
+            actions = ttk.Frame(preview)
+            actions.pack(pady=5)
+            ttk.Button(actions, text="Save sign region", command=save).pack(side="left", padx=4)
+            ttk.Button(actions, text="Save and reprocess sign", command=lambda: save(True)).pack(side="left", padx=4)
         details = "\n".join(filter(None, (row.get("original"), row.get("translation"), *row["issues"])))
         ttk.Label(preview, text=details, wraplength=900, padding=8).pack()
