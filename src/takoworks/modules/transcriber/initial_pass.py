@@ -15,6 +15,7 @@ import time
 import pysubs2
 
 from ...shared.series_instructions import markdown_terminology_pairs
+from ...shared.subtitle_text import normalize_subtitle_text
 
 
 ASR_TIMESTAMP_RE = re.compile(
@@ -27,6 +28,7 @@ UNSAFE_ACTOR_RE = re.compile(r"[\x00-\x1f\x7f,{}\\]")
 def clean_asr_text(text):
     """Remove only ASR time ranges, retaining other bracketed dialogue."""
     text = ASR_TIMESTAMP_RE.sub("", text)
+    text = normalize_subtitle_text(text, spanish=False)
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
@@ -463,7 +465,7 @@ def verify_with_pdf(subs, pdf_path, lang, output_dir, *, series_name="", instruc
                 save_report()
                 check_cancel(cancel_event)
                 for line in result:
-                    subs[line["id"] - 1].text = line["text"]
+                    subs[line["id"] - 1].text = normalize_subtitle_text(line["text"], spanish=False)
                     subs[line["id"] - 1].name = line["actor"]
                     if line["actor_uncertain"]:
                         print(f"[Verification gpt] Actor unresolved on ASS line {line['id']}: "

@@ -39,6 +39,8 @@ from .source_type import describe_source_type, normalize_source_type
 from ...shared.series_instructions import read_series_instructions
 from ...shared.openai_client import OPENAI_MODEL
 from ...shared.api_costs import DEFAULT_PRICE_PER_1K, _read_price, load_price_table, calculate_cost
+from ...shared.subtitle_text import DRAWING, SPANISH_SUBTITLE_RULES, normalize_subtitle_text
+from ...shared.line_breaks import SpanishLineBreaks, load_spanish_line_breaks
 
 try:
     import requests  # type: ignore
@@ -298,7 +300,10 @@ def _normalize_dialogue_marker_line(line: str) -> str:
         return txt
     # Some source lines arrive as "！-texto"; the dialogue marker should own
     # the start of the line so romaji/notes can keep both speakers grouped.
-    return re.sub(r"^[\s!！?？。．…]+(?=-)", "", txt)
+    match = re.match(r"^([\s!！?？。．…]+)-", txt)
+    if match:
+        return "-" + match[1].strip() + txt[match.end():]
+    return txt
 
 
 def _has_dialogue_marker(line: str) -> bool:
@@ -415,8 +420,7 @@ def _warn_missing_usage(model_key: str) -> None:
         return
     display = DISPLAY_NAMES.get(model_key, model_key)
     print(
-        f"[Costs] {display} no devolvió metadatos de uso; se asume coste=0. "
-        "Revisa la versión del SDK o las opciones de la API si quieres token counts reales."
+        f"[Costs] {display} returned no usage metadata. Its cost summary only includes reported tokens."
     )
     _WARNED_MISSING_USAGE.add(model_key)
 
@@ -588,6 +592,11 @@ def log_cost_summary(run_id: str, usage_by_model: Dict[str, ApiUsage], series_na
         )
     total_tokens = sum(u.total_tokens for u in usage_by_model.values())
     total_cost = sum(u.cost_usd for u in usage_by_model.values())
+    review_usage = [usage for key, usage in usage_by_model.items() if key.startswith("Review ")]
+    if review_usage:
+        review_tokens = sum(u.total_tokens for u in review_usage)
+        review_cost = sum(u.cost_usd for u in review_usage)
+        print(f"[Costs] Review total: tokens={review_tokens} cost_usd={_format_cost(review_cost)}")
     print(f"[Costs] TOTAL: tokens={total_tokens} cost_usd=${total_cost:.4f}")
 
 
@@ -790,22 +799,25 @@ def refine_japanese_punctuation_free(lines: List[str]) -> List[str]:
             "(weight/punctuation_position_model.pth); using original text. "
             f"Details: {e}"
         )
-        return lines
+        return [normalize_subtitle_text(line or "", spanish=False) for line in lines]
 
     out: List[str] = []
+    protected_punctuation = re.compile(r"[.．]{3,}|[…‥⋯!?！？]+")
     for t in lines:
-        txt = (t or "").strip()
+        txt = normalize_subtitle_text((t or "").strip(), spanish=False)
         if not txt:
-            out.append(t)
+            out.append(txt)
             continue
 
         cleaned = strip_ja_punct(txt)
         try:
             fixed = process_long_text(cleaned)
-            out.append(fixed)
+            if protected_punctuation.findall(fixed) != protected_punctuation.findall(txt):
+                fixed = txt
+            out.append(normalize_subtitle_text(fixed, spanish=False))
         except Exception as e:
             print(f"[JA punctuation] Error processing line, keeping original: {e}")
-            out.append(t)
+            out.append(txt)
 
     return out
 
@@ -935,8 +947,8 @@ def refine_punctuation_free(lines: List[str], lang: str) -> List[str]:
 def clean_repetitions(text: str) -> str:
     """
     Reducir repeticiones absurdas de caracteres (ej.: たたたたたたたたた...).
-    - Colapsa cualquier carácter repetido más de 4 veces seguidas a 4 repeticiones.
-    - Si la línea sigue siendo muy larga y con muy poca variedad de caracteres,
+    - Colapsa letras y números repetidos más de 4 veces seguidas a 4 repeticiones.
+    - Si la línea alfanumérica sigue siendo muy larga y con muy poca variedad de caracteres,
       la recorta para evitar monstruos tipo '痛たたたたたたたたたたたたたたた...'.
     """
     import re
@@ -950,11 +962,11 @@ def clean_repetitions(text: str) -> str:
         ch = match.group(1)
         return ch * 4  # máximo 4 repeticiones seguidas
 
-    text = re.sub(r"(.)\1{4,}", _collapse, text)
+    text = re.sub(r"([^\W_])\1{4,}", _collapse, text)
 
     # 2) Si la línea es muy larga pero con pocos caracteres distintos,
     #    probablemente sea una onomatopeya loca → la recortamos.
-    if len(text) > 50:
+    if len(text) > 50 and text.isalnum():
         unique_chars = set(text)
         if len(unique_chars) < 10:
             # nos quedamos con los primeros 30 caracteres, suficiente para "痛たたたた…"
@@ -1735,7 +1747,8 @@ def build_system_prompt(lang: str, series_name: str, source_type: str, terminolo
         "pero sin perder información ni matices importantes.\n"
         "- Mantén nombres propios y terminología coherentes entre episodios; cuando exista "
         "una versión oficial del material original, intenta aproximarte a su terminología "
-        "sin sacrificar naturalidad.\n\n"
+        "sin sacrificar naturalidad.\n"
+        f"- {SPANISH_SUBTITLE_RULES}\n\n"
         "Salida:\n"
         "- Para cada lote de N líneas, debes devolver EXCLUSIVAMENTE un JSON con el "
         "siguiente formato:\n"
@@ -2894,6 +2907,7 @@ def apply_translations_and_save_subs(
     base_subs: pysubs2.SSAFile,
     translations: List[str],
     output_path: str,
+    line_breaks: Optional[SpanishLineBreaks] = None,
 ):
     subs_out = copy.deepcopy(base_subs)
     events_out = [ev for ev in subs_out if not getattr(ev, "is_comment", False)]
@@ -2908,7 +2922,10 @@ def apply_translations_and_save_subs(
         if not trans:
             continue
 
-        ev.text = trans
+        translated = normalize_subtitle_text(trans)
+        if line_breaks is not None and trans != normalize_subtitle_text(_event_source_text(ev), spanish=False):
+            translated = line_breaks.segment(translated)
+        ev.text = translated
 
     subs_out.save(output_path, encoding="utf-8-sig")
     print(f"Saved: {output_path}")
@@ -2951,13 +2968,23 @@ def generate_html(
     translations_by_model: Dict[str, List[str]],
     output_path: str,
     has_romanization: bool = True,
+    editable_files: Optional[Dict[str, str]] = None,
 ):
     """
     Genera un HTML con columnas:
     Texto original | Romaji/Pinyin | Nota contextual | GPT | Claude | Gemini | DeepSeek
     Todas las columnas con el mismo ancho.
     """
+    from .html_editor import EDITOR_HEAD, ass_export, edit_control, editor_script
+
     events = [ev for ev in subs if not getattr(ev, "is_comment", False)]
+    keys = ("gpt", "claude", "gemini", "deepseek")
+    editable_files = editable_files or {}
+    export_keys = list(editable_files)
+    exported_texts = {
+        key: [event.text for event in pysubs2.load(path, encoding="utf-8-sig") if not event.is_comment]
+        for key, path in editable_files.items()
+    }
 
     gpt = translations_by_model.get("gpt", [])
     claude = translations_by_model.get("claude", [])
@@ -2965,23 +2992,28 @@ def generate_html(
     deepseek = translations_by_model.get("deepseek", [])
 
     def safe_get(lst: List[str], idx: int) -> str:
-        return lst[idx].strip() if idx < len(lst) else ""
+        return normalize_subtitle_text(lst[idx].strip()) if idx < len(lst) else ""
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("<!DOCTYPE html><html><head><meta charset='utf-8'>")
         f.write("<title>Subtitle summary</title>")
+        if export_keys:
+            f.write(EDITOR_HEAD)
         f.write(
             "<style>"
             "body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;}"
             "table{border-collapse:collapse;width:100%;table-layout:fixed;}"
             "th,td{border:1px solid #ccc;padding:4px;vertical-align:top;"
-            "width:14%;word-wrap:break-word;overflow-wrap:break-word;}"
+            "word-wrap:break-word;overflow-wrap:break-word;}"
             "th{background:#f0f0f0;}"
             "tr:nth-child(even){background:#fafafa;}"
             "</style>"
         )
         f.write("</head><body>")
         f.write("<h2>Subtitle summary</h2>")
+        for index, key in enumerate(export_keys):
+            f.write(f"<button type='button' data-download='{index}'>"
+                    f"Download edited {DISPLAY_NAMES[key]} ASS</button> ")
         f.write("<table><thead><tr>")
         headers = [
             "Original text",
@@ -3016,14 +3048,31 @@ def generate_html(
 
             f.write("<tr>")
             for col_idx, v in enumerate(row_vals):
-                if col_idx == 2 and v:  # columna "Context note"
+                label = headers[col_idx]
+                cell_open = f"<td data-label='{label}'>" if export_keys else "<td>"
+                if col_idx == 2 and v:
                     cell_html = format_morph_cell_html(v)
-                    f.write("<td>" + cell_html + "</td>")
+                    f.write(cell_open + cell_html + "</td>")
                 else:
-                    f.write("<td>" + html.escape(v).replace("\n", "<br>") + "</td>")
+                    editor = ""
+                    if col_idx >= 3 and not DRAWING.search(ev.text):
+                        key = keys[col_idx - 3]
+                        if key in editable_files:
+                            if v == normalize_subtitle_text(_event_source_text(ev), spanish=False):
+                                v = ""
+                            elif v and i < len(exported_texts[key]):
+                                v = exported_texts[key][i]
+                            editor = edit_control(export_keys.index(key), i, v,
+                                                  label="Edit translation" if v else "Add translation")
+                    if col_idx >= 3:
+                        v = re.sub(r"\\[Nn]", "\n", v)
+                    f.write(cell_open + html.escape(v).replace("\n", "<br>") + editor + "</td>")
             f.write("</tr>")
 
-        f.write("</tbody></table></body></html>")
+        f.write("</tbody></table>")
+        if export_keys:
+            f.write(editor_script([ass_export(editable_files[key]) for key in export_keys]))
+        f.write("</body></html>")
 
     print(f"[+] HTML generated: {output_path}")
 
@@ -3042,6 +3091,8 @@ def process_all_models_with_subs(
     out_dir: str,
     terminology_instructions: str = "",
     translation_diagnostics: Optional[Dict[str, str]] = None,
+    segment_spanish: bool = True,
+    subtitle_edit_dir: Optional[str] = None,
 ) -> Tuple[Dict[str, List[str]], Dict[str, ApiUsage], Dict[str, float]]:
     def _should_write_output(reason: Optional[str]) -> bool:
         return reason not in {"missing_key", "client_error", "auth_error", "billing_error"}
@@ -3057,7 +3108,7 @@ def process_all_models_with_subs(
     events = [ev for ev in subs if not getattr(ev, "is_comment", False)]
     src_lines: List[str] = []
     for ev in events:
-        src_lines.append(_event_source_text(ev))
+        src_lines.append(normalize_subtitle_text(_event_source_text(ev), spanish=False))
 
     total = len(src_lines)
     print(f"There are {total} dialogue lines to translate.")
@@ -3069,6 +3120,7 @@ def process_all_models_with_subs(
 
     os.makedirs(out_dir, exist_ok=True)
     debug_dir = os.path.join(out_dir, "_debug", base_name)
+    line_breaks = load_spanish_line_breaks(subtitle_edit_dir) if segment_spanish else None
 
     translations_by_model: Dict[str, List[str]] = {}
     usage_by_model: Dict[str, ApiUsage] = {}
@@ -3090,7 +3142,7 @@ def process_all_models_with_subs(
             skipped["gpt"] = gpt_skip
         if _should_write_output(gpt_skip):
             gpt_out = os.path.join(out_dir, f"{base_name}_gpt.ass")
-            apply_translations_and_save_subs(subs, gpt_trans, gpt_out)
+            apply_translations_and_save_subs(subs, gpt_trans, gpt_out, line_breaks)
         else:
             print(f"[{DISPLAY_NAMES['gpt']}] No file written (reason: {gpt_skip}).")
         print(f"[{DISPLAY_NAMES['gpt']}] Total time: {elapsed:.1f} s\n")
@@ -3110,7 +3162,7 @@ def process_all_models_with_subs(
             skipped["claude"] = claude_skip
         if _should_write_output(claude_skip):
             claude_out = os.path.join(out_dir, f"{base_name}_claude.ass")
-            apply_translations_and_save_subs(subs, claude_trans, claude_out)
+            apply_translations_and_save_subs(subs, claude_trans, claude_out, line_breaks)
         else:
             print(f"[{DISPLAY_NAMES['claude']}] No file written (reason: {claude_skip}).")
         print(f"[{DISPLAY_NAMES['claude']}] Total time: {elapsed:.1f} s\n")
@@ -3130,7 +3182,7 @@ def process_all_models_with_subs(
         if _should_write_output(gemini_skip):
             translations_by_model["gemini"] = gemini_trans
             gemini_out = os.path.join(out_dir, f"{base_name}_gemini.ass")
-            apply_translations_and_save_subs(subs, gemini_trans, gemini_out)
+            apply_translations_and_save_subs(subs, gemini_trans, gemini_out, line_breaks)
         else:
             print(f"[{DISPLAY_NAMES['gemini']}] No file written (reason: {gemini_skip}).")
         print(f"[{DISPLAY_NAMES['gemini']}] Total time: {elapsed:.1f} s\n")
@@ -3150,7 +3202,7 @@ def process_all_models_with_subs(
             skipped["deepseek"] = deepseek_skip
         if _should_write_output(deepseek_skip):
             deepseek_out = os.path.join(out_dir, f"{base_name}_deepseek.ass")
-            apply_translations_and_save_subs(subs, deepseek_trans, deepseek_out)
+            apply_translations_and_save_subs(subs, deepseek_trans, deepseek_out, line_breaks)
         else:
             print(f"[{DISPLAY_NAMES['deepseek']}] No file written (reason: {deepseek_skip}).")
         print(f"[{DISPLAY_NAMES['deepseek']}] Total time: {elapsed:.1f} s\n")
@@ -3280,7 +3332,33 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
     )
 
     parser.add_argument("--final-pass", action="store_true", help="Review all translations with GPT and write _final.ass and notes.")
+    parser.add_argument("--review", type=int, choices=(1, 2, 3), metavar="PASSES",
+                        help="Review an existing _final.ass or run after --final-pass.")
+    parser.add_argument("--review-pdf", default="", help="Japanese episode PDF for Review.")
+    parser.add_argument("--review-models", default="gpt",
+                        help="Comma-separated Review models. Uses the same names as --models. Default: gpt.")
+    parser.add_argument("--no-spanish-line-breaks", action="store_true",
+                        help="Keep the line breaks supplied by the translation models.")
+    parser.add_argument("--subtitle-edit-dir", default=None,
+                        help="Subtitle Edit settings folder for Spanish line breaking.")
     args = parser.parse_args(argv)
+    review_pdf = args.review_pdf or args.reference_pdf
+    review_input = os.path.splitext(args.ass_in)[0].lower().endswith("_final")
+    if args.review:
+        from .initial_pass import validate_reference_pdf
+        from .review import MODELS as review_choices, run_review
+
+        review_models = [key for key in review_choices if key in normalize_models_arg(args.review_models)]
+        if not review_models:
+            parser.error("Select at least one valid Review model.")
+        if not review_input and not args.final_pass:
+            parser.error("Review requires a _final.ass input or --final-pass.")
+        if args.lang == "zh":
+            parser.error("Review requires Japanese source material.")
+        try:
+            validate_reference_pdf(review_pdf)
+        except ValueError as exc:
+            parser.error(str(exc))
     do_romanization = args.do_roman or args.do_roman_morph
     do_context_note = args.do_context_note or args.do_roman_morph
 
@@ -3301,11 +3379,25 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
     base_name = args.base_name or os.path.splitext(os.path.basename(ass_in))[0]
     run_id = str(uuid.uuid4())
 
+    if args.review and review_input:
+        usage_by_model, model_timings = {}, {}
+        series_name = args.series or ""
+        try:
+            run_review(ass_in, review_pdf, args.review, review_models, out_dir,
+                       instructions=terminology_instructions, cancel_event=cancel_event,
+                       usage_by_model=usage_by_model, model_timings=model_timings)
+        finally:
+            log_cost_summary(run_id, usage_by_model, series_name, base_name)
+            persist_costs_to_supabase(run_id, series_name, base_name, "ja", usage_by_model)
+        return
+
     if not args.skip_asr and not video_in:
         raise SystemExit("Missing video_in (required unless --skip-asr is set).")
 
     # Idioma, serie y tipo de material
-    if args.lang:
+    if args.review:
+        lang = "ja"
+    elif args.lang:
         lang = args.lang
     else:
         lang = ask_language()
@@ -3437,15 +3529,18 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
         out_dir,
         terminology_instructions=terminology_instructions,
         translation_diagnostics=translation_diagnostics,
+        segment_spanish=not args.no_spanish_line_breaks,
+        subtitle_edit_dir=args.subtitle_edit_dir,
     )
 
+    final_path = os.path.join(out_dir, f"{base_name}_final.ass")
     if args.final_pass:
         from ...shared.final_pass import run_final_pass
 
         final_usage = run_final_pass(
             asr_out, {key: value for key, value in translations_by_model.items()
                       if translation_diagnostics.get(key) not in {"missing_key", "client_error", "auth_error"}},
-            os.path.join(out_dir, f"{base_name}_final.ass"),
+            final_path,
             source_lang=lang, model=OPENAI_MODEL,
             instructions=terminology_instructions, cancel_event=cancel_event,
             source_notes=[f"Translation {key}: {reason}; translated text may be missing."
@@ -3474,6 +3569,17 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
             f"total={context_note_usage.total_tokens} cost_usd=${context_note_usage.cost_usd:.4f}"
         )
 
+    if args.review:
+        try:
+            run_review(final_path, review_pdf, args.review, review_models, out_dir,
+                       instructions=terminology_instructions, cancel_event=cancel_event,
+                       source_texts=[_event_source_text(ev) for ev in subs if not ev.is_comment],
+                       usage_by_model=usage_by_model, model_timings=model_timings)
+        except Exception:
+            persist_costs_to_supabase(run_id, series_name, base_name, lang, usage_by_model)
+            log_cost_summary(run_id, {**usage_by_model, **verification_usage}, series_name, base_name)
+            raise
+
     if usage_by_model:
         # Verification was already persisted, including on failed runs.
         persist_costs_to_supabase(run_id, series_name, base_name, lang, usage_by_model)
@@ -3493,9 +3599,15 @@ def main(argv: Optional[List[str]] = None, *, cancel_event=None):
     # 3) HTML opcional
     if args.html:
         html_out = os.path.join(out_dir, f"{base_name}_summary.html")
+        editable_files = {
+            key: os.path.join(out_dir, f"{base_name}_{key}.ass") for key in translations_by_model
+            if translation_diagnostics.get(key) not in {"missing_key", "client_error", "auth_error", "billing_error"}
+            and os.path.isfile(os.path.join(out_dir, f"{base_name}_{key}.ass"))
+        }
         generate_html(
             subs, translations_by_model, html_out,
             has_romanization=do_romanization or not do_context_note,
+            editable_files=editable_files,
         )
 
 

@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 from ...config import DEFAULT_ROMANIZATION_PROVIDER, save_config
+from .review import MODELS as REVIEW_MODELS
 from .source_type import normalize_source_type
 
 SERIES_HISTORY_LIMIT = 25
@@ -87,7 +88,12 @@ class TranscriberPanel(ttk.Frame):
         self.romanization_provider_var = tk.StringVar(value="DeepSeek" if saved_romanization == "deepseek" else "GPT")
         self.v_context_note = tk.BooleanVar(value=True)
         self.v_html = tk.BooleanVar(value=True)
+        self.v_spanish_line_breaks = tk.BooleanVar(value=cfg["last"].get("transcriber_spanish_line_breaks", True))
         self.v_final_pass = tk.BooleanVar(value=cfg["last"].get("transcriber_final_pass", False))
+        self.v_review = tk.BooleanVar(value=cfg["last"].get("transcriber_review", False))
+        self.review_passes = tk.StringVar(value=cfg["last"].get("transcriber_review_passes", "1"))
+        saved_models = cfg["last"].get("transcriber_review_models", ["gpt"])
+        self.review_models = {key: tk.BooleanVar(value=key in saved_models) for key in REVIEW_MODELS}
 
         self.v_gpt = tk.BooleanVar(value=True)
         self.v_claude = tk.BooleanVar(value=True)
@@ -181,8 +187,29 @@ class TranscriberPanel(ttk.Frame):
         ttk.Checkbutton(opts, text="Generate summary HTML", variable=self.v_html).pack(anchor="w", padx=8, pady=2)
         ttk.Checkbutton(opts, text="Final Pass", variable=self.v_final_pass).pack(anchor="w", padx=8, pady=2)
 
+        review = ttk.LabelFrame(frm, text="PDF Translation Review")
+        review.pack(fill="x", pady=4)
+        review_row = ttk.Frame(review)
+        review_row.pack(anchor="w", padx=8, pady=3)
+        ttk.Checkbutton(review_row, text="Review", variable=self.v_review,
+                        command=self._toggle_video).pack(side="left")
+        ttk.Label(review_row, text="Passes").pack(side="left", padx=(12, 4))
+        self.review_pass_combo = ttk.Combobox(review_row, values=("1", "2", "3"),
+                                              textvariable=self.review_passes, width=3, state="readonly")
+        self.review_pass_combo.pack(side="left")
+        model_row = ttk.Frame(review)
+        model_row.pack(anchor="w", padx=8, pady=3)
+        self.review_model_buttons = []
+        for key, label in REVIEW_MODELS.items():
+            button = ttk.Checkbutton(model_row, text=label, variable=self.review_models[key])
+            button.pack(side="left", padx=(0, 8))
+            self.review_model_buttons.append(button)
+
         models = ttk.LabelFrame(frm, text="Translation Models")
         models.pack(fill="x", pady=8)
+        ttk.Checkbutton(models, text="Apply Spanish line breaks", variable=self.v_spanish_line_breaks).pack(
+            anchor="w", padx=8, pady=3,
+        )
 
         rowm = ttk.Frame(models); rowm.pack(anchor="w", padx=8, pady=4)
         ttk.Checkbutton(rowm, text="GPT-6.2 Sol", variable=self.v_gpt).pack(side="left", padx=6)
@@ -205,9 +232,13 @@ class TranscriberPanel(ttk.Frame):
         purfview_state = "normal" if not skip and self.asr_engine_var.get() == "purfview" else "disabled"
         self.purfview_entry.configure(state=purfview_state)
         self.purfview_btn.configure(state=purfview_state)
-        pdf_state = "normal" if self.v_verify_pdf.get() else "disabled"
+        review = self.v_review.get()
+        pdf_state = "normal" if self.v_verify_pdf.get() or review else "disabled"
         self.pdf_entry.configure(state=pdf_state)
         self.pdf_btn.configure(state=pdf_state)
+        self.review_pass_combo.configure(state="readonly" if review else "disabled")
+        for button in self.review_model_buttons:
+            button.configure(state="normal" if review else "disabled")
 
     def _pick_purfview(self):
         p = filedialog.askopenfilename(filetypes=[("Faster Whisper XXL", "*.exe"), ("All files", "*.*")])
@@ -260,13 +291,24 @@ class TranscriberPanel(ttk.Frame):
 
         skip_asr = bool(self.v_skip_asr.get())
         verify_pdf = bool(self.v_verify_pdf.get())
+        review = self.v_review.get()
+        final_pass = bool(self.v_final_pass.get())
+        review_only = review and os.path.splitext(ass_in)[0].lower().endswith("_final")
+        review_passes = self.review_passes.get()
+        review_models = [key for key, selected in self.review_models.items() if selected.get()]
+        if review and (not (review_only or final_pass) or self.lang_var.get() != "ja"):
+            messagebox.showerror("Error", "Review requires Japanese source material and a _final.ass input or Final Pass.")
+            return
+        if review and (not review_models or review_passes not in {"1", "2", "3"}):
+            messagebox.showerror("Error", "Select one to three Review passes and at least one Review model.")
+            return
         reference_pdf = self.pdf_var.get().strip()
         asr_engine = self.asr_engine_var.get()
         purfview_exe = self.purfview_var.get().strip()
-        if verify_pdf and (not os.path.isfile(reference_pdf) or not reference_pdf.lower().endswith(".pdf")):
-            messagebox.showerror("Error", "Select a valid episode PDF for transcript verification.")
+        if (verify_pdf or review) and (not os.path.isfile(reference_pdf) or not reference_pdf.lower().endswith(".pdf")):
+            messagebox.showerror("Error", "Select a valid episode PDF.")
             return
-        if not skip_asr and asr_engine == "purfview":
+        if not review_only and not skip_asr and asr_engine == "purfview":
             from .initial_pass import resolve_purfview
             try:
                 purfview_exe = resolve_purfview(purfview_exe)
@@ -274,7 +316,7 @@ class TranscriberPanel(ttk.Frame):
                 messagebox.showerror("Error", str(exc))
                 return
         video_in = self.video_var.get().strip()
-        if not skip_asr and (not video_in or not os.path.isfile(video_in)):
+        if not review_only and not skip_asr and (not video_in or not os.path.isfile(video_in)):
             messagebox.showerror("Error", "Select a valid video or check Ignore transcription.")
             return
 
@@ -300,8 +342,12 @@ class TranscriberPanel(ttk.Frame):
         self.cfg["last"]["video_in"] = video_in
         self.cfg["last"]["out_dir"] = out_dir
         self.cfg["last"]["transcriber_instructions_md"] = os.path.abspath(instructions_md) if instructions_md else ""
-        final_pass = bool(self.v_final_pass.get())
         self.cfg["last"]["transcriber_final_pass"] = final_pass
+        segment_spanish = self.v_spanish_line_breaks.get()
+        self.cfg["last"]["transcriber_spanish_line_breaks"] = segment_spanish
+        self.cfg["last"]["transcriber_review"] = review
+        self.cfg["last"]["transcriber_review_passes"] = review_passes
+        self.cfg["last"]["transcriber_review_models"] = review_models
         self.cfg["last"]["transcriber_reference_pdf"] = reference_pdf
         self.cfg["last"]["transcriber_verify_pdf"] = verify_pdf
         self.cfg["last"]["transcriber_asr_engine"] = asr_engine
@@ -346,6 +392,11 @@ class TranscriberPanel(ttk.Frame):
                 argv += ["--skip-asr"]
             if final_pass:
                 argv += ["--final-pass"]
+            if not segment_spanish:
+                argv += ["--no-spanish-line-breaks"]
+            if review:
+                argv += ["--review", review_passes, "--review-pdf", reference_pdf,
+                         "--review-models", ",".join(review_models)]
 
             old_argv = sys.argv
             old_out, old_err = sys.stdout, sys.stderr

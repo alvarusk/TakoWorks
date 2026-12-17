@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .openai_client import OPENAI_MODEL, create_openai_client
 from .api_costs import load_price_table, calculate_cost
+from .subtitle_text import SPANISH_SUBTITLE_RULES, normalize_subtitle_text
 from ..modules.transferer.transferer import parse_ass
 
 TAG_RE = re.compile(r"\{[^}]*\}")
@@ -125,6 +126,7 @@ def run_final_pass(reference_path, translations, output_path, *, source_lang,
             if len(texts) != len(events):
                 raise ValueError(f"{engine}: translations do not match the reference events.")
         rules = Path(__file__).with_suffix(".md").read_text(encoding="utf-8")
+        rules += "\n\n" + SPANISH_SUBTITLE_RULES
         if instructions:
             rules += "\n\nTerminologia e instrucciones de la serie:\n" + instructions
         records = []
@@ -203,6 +205,7 @@ def run_final_pass(reference_path, translations, output_path, *, source_lang,
                         if not isinstance(item.get("text"), str) or not isinstance(item.get("notes"), list) or not all(isinstance(n, str) for n in item["notes"]):
                             errors.append(f"Subtitle {record['id']}: Invalid text or notes")
                             continue
+                        item["text"] = normalize_subtitle_text(item["text"])
                         problems = validate_subtitle(item["text"], record["duration_ms"], record["required_tags"])
                         if unsafe_ass(item["text"], record["required_tags"]):
                             errors.append(f"Subtitle {item['id']}: Empty text or altered ASS formatting")
@@ -234,6 +237,7 @@ def run_final_pass(reference_path, translations, output_path, *, source_lang,
                     text = fallback[record["id"] - 1]
                     # Keep GPT's wording while preventing physical ASS event breaks.
                     text = text.replace("\r\n", r"\N").replace("\r", r"\N").replace("\n", r"\N")
+                    text = normalize_subtitle_text(text)
                     problems = validate_subtitle(text, record["duration_ms"], record["required_tags"])
                     outputs[record["id"]] = text + "{FINAL PASS FALLBACK GPT}"
                     unresolved += 1

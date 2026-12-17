@@ -16,6 +16,7 @@ import requests
 
 from ...config import load_config
 from ...shared.series_instructions import read_series_instructions, terminology_pairs_csv
+from ...shared.subtitle_text import normalize_subtitle_text
 from ..transferer.transferer import parse_ass
 
 DEEPL_PRO_URL = "https://api.deepl.com"
@@ -95,7 +96,7 @@ def _deepl_base_url(auth_key: str) -> str:
 def _normalize_translated_text(text: str) -> str:
     text = (text or "").translate(QUOTE_TRANSLATION_TABLE)
     text = text.replace("...", "…")
-    return text
+    return normalize_subtitle_text(text)
 
 
 def _make_output_path(src_path: str) -> str:

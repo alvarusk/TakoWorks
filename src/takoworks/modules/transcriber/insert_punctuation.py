@@ -79,15 +79,11 @@ def _postprocess(text: str) -> str:
     text = re.sub(r"\s+([\?!])", r"\1", text)
     text = re.sub(r"\s+([，。、。？！；])", r"\1", text)
 
-    # 2) ? .  -> ?   y   ! . -> !
-    text = re.sub(r"\?\s*\.", "?", text)
-    text = re.sub(r"!\s*\.", "!", text)
-
-    # 3) ha (palabra completa) -> wa
+    # ha (palabra completa) -> wa
     #    Nota: si estaba al inicio de frase, luego se capitaliza (Wa)
     text = re.sub(r"\bha\b", "wa", text, flags=re.IGNORECASE)
 
-    # 4) Capitalización de frases (si hay latín; en japonés no afecta)
+    # Capitalización de frases (si hay latín; en japonés no afecta)
     text = _capitalize_sentences(text)
 
     return text
