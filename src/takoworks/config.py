@@ -151,8 +151,9 @@ def load_config() -> Dict[str, Any]:
 
     # merge suave
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    cfg.update({k: v for k, v in data.items() if k in cfg})
-    cfg.update({k: v for k, v in local_data.items() if k in cfg})
+    # Deep copies: the sub-merges below must not mutate local_data through shared dicts
+    cfg.update({k: json.loads(json.dumps(v)) for k, v in data.items() if k in cfg})
+    cfg.update({k: json.loads(json.dumps(v)) for k, v in local_data.items() if k in cfg})
 
     # sub-merge
     if isinstance(data.get("stylizer_options"), dict):
